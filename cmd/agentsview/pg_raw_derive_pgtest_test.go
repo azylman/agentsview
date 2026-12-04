@@ -10,11 +10,13 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -26,6 +28,28 @@ import (
 	"go.kenn.io/agentsview/internal/rawderive"
 	"go.kenn.io/agentsview/internal/rawsync"
 )
+
+func TestHostedProvisionVectorGenerationFollowsArchiveContent(t *testing.T) {
+	cfg, admin := hostedRuntimeConfig(t)
+	_, err := admin.ExecContext(t.Context(), `CREATE EXTENSION IF NOT EXISTS vector SCHEMA public`)
+	require.NoError(t, err)
+	t.Setenv("AGENTSVIEW_DATA_DIR", cfg.DataDir)
+	t.Setenv("AGENTSVIEW_PG_URL", "")
+	t.Setenv("AGENTSVIEW_PG_SCHEMA", "")
+	configText := fmt.Sprintf("archive_content = \"usage\"\n[pg.owner]\nurl = %q\nschema = %q\nraw_tenant = %q\n[vector]\nenabled = true\n", os.Getenv("TEST_PG_URL"), cfg.PG.Schema, cfg.PG.RawTenant)
+	require.NoError(t, os.WriteFile(filepath.Join(cfg.DataDir, "config.toml"), []byte(configText), 0600))
+	output, err := executeCommand(newPGHostedProvisionCommand(), "owner")
+	require.NoError(t, err, output)
+	var count int
+	require.NoError(t, admin.QueryRowContext(t.Context(), `SELECT count(*) FROM vector_generations`).Scan(&count))
+	assert.Zero(t, count)
+	configText = fmt.Sprintf("archive_content = \"full\"\n[pg.owner]\nurl = %q\nschema = %q\nraw_tenant = %q\n[vector]\nenabled = true\n", os.Getenv("TEST_PG_URL"), cfg.PG.Schema, cfg.PG.RawTenant)
+	require.NoError(t, os.WriteFile(filepath.Join(cfg.DataDir, "config.toml"), []byte(configText), 0600))
+	output, err = executeCommand(newPGHostedProvisionCommand(), "owner")
+	require.NoError(t, err, output)
+	require.NoError(t, admin.QueryRowContext(t.Context(), `SELECT count(*) FROM vector_generations`).Scan(&count))
+	assert.Equal(t, 1, count)
+}
 
 func hostedRuntimeConfig(t *testing.T) (config.Config, *sql.DB) {
 	t.Helper()
@@ -65,7 +89,6 @@ func TestHostedRuntimePreparationOffRetainsPublicReads(t *testing.T) {
 	require.NoError(t, os.WriteFile(filepath.Join(cfg.DataDir, pgRawSyncDataDirectory), []byte("occupied"), 0600))
 	startup, err := prepareReplicaServeImpl(t.Context(), pgReplica{}, cfg, "", nil, false)
 	require.NoError(t, err)
-	require.Nil(t, startup.startWorker)
 	startup.cleanup()
 	startup.cleanup()
 	store, closeStore, err := openPGReadStore(t.Context(), cfg, cfg.PG)
@@ -76,6 +99,54 @@ func TestHostedRuntimePreparationOffRetainsPublicReads(t *testing.T) {
 	cfg.PG.RawTenant = ""
 	_, err = prepareReplicaServeImpl(t.Context(), pgReplica{}, cfg, "", nil, false)
 	require.ErrorContains(t, err, "raw_tenant")
+}
+
+func TestHostedPricingWorkerReadinessAndShutdown(t *testing.T) {
+	entered := make(chan struct{})
+	canceled := make(chan error, 1)
+	release := make(chan struct{})
+	var enteredOnce, canceledOnce, releaseOnce sync.Once
+	withPricingCatalogTransport(t, pricingCatalogTransport{before: func(req *http.Request) {
+		enteredOnce.Do(func() { close(entered) })
+		<-req.Context().Done()
+		canceledOnce.Do(func() { canceled <- req.Context().Err() })
+		<-release
+	}})
+	cfg, _ := hostedRuntimeConfig(t)
+	startup, err := prepareReplicaServeImpl(t.Context(), pgReplica{}, cfg, "", nil, false)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		releaseOnce.Do(func() { close(release) })
+		startup.cleanup()
+	})
+	startup.startWorker()
+	select {
+	case <-entered:
+	case <-time.After(30 * time.Second):
+		t.Fatal("pricing fetch did not start")
+	}
+	stopped := make(chan struct{})
+	go func() {
+		startup.cleanup()
+		close(stopped)
+	}()
+	select {
+	case err := <-canceled:
+		require.ErrorIs(t, err, context.Canceled)
+	case <-time.After(30 * time.Second):
+		t.Fatal("shutdown did not cancel the pricing fetch")
+	}
+	select {
+	case <-stopped:
+		t.Fatal("shutdown returned before the pricing fetch finished")
+	case <-time.After(time.Second): //nolint:kennlint // deadlinetest: the transport holds the canceled fetch until release
+	}
+	releaseOnce.Do(func() { close(release) })
+	select {
+	case <-stopped:
+	case <-time.After(30 * time.Second):
+		t.Fatal("shutdown did not join the pricing worker")
+	}
 }
 
 func TestHostedRuntimeHealthRequiresStatusToken(t *testing.T) {
@@ -126,6 +197,7 @@ func TestHostedRuntimeHealthRequiresStatusToken(t *testing.T) {
 }
 
 func TestHostedRuntimePreparationSandboxAndIdle(t *testing.T) {
+	withPricingCatalogTransport(t, pricingCatalogTransport{})
 	cfg, _ := hostedRuntimeConfig(t)
 	cfg.PG.RawDerivation = true
 	p, err := rawderive.NewSubprocessParser(5 * time.Second)

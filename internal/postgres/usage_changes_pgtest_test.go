@@ -551,7 +551,8 @@ func TestUsageJournalUpgradesHistoryToken(t *testing.T) {
     END IF;`, 1)
 	quotedSchema, err := quoteIdentifier(syncer.schema)
 	require.NoError(t, err)
-	_, err = store.pg.ExecContext(ctx, fmt.Sprintf(`DROP FUNCTION mark_dashboard_messages() CASCADE;
+	_, err = store.pg.ExecContext(ctx, fmt.Sprintf(`DROP FUNCTION mark_activity_spawn() CASCADE;
+ DROP FUNCTION mark_dashboard_messages() CASCADE;
  DROP FUNCTION mark_dashboard_tool_calls() CASCADE;
  DELETE FROM sync_metadata WHERE key IN ('dashboard_common','dashboard_tools','dashboard_velocity','dashboard_signals','dashboard_scope');
  UPDATE sync_metadata SET value='1' WHERE key='usage_change_journal_version';
@@ -562,7 +563,7 @@ func TestUsageJournalUpgradesHistoryToken(t *testing.T) {
 	require.NoError(t, EnsureSchema(ctx, syncer.pg, syncer.schema))
 	var version, before string
 	require.NoError(t, store.pg.QueryRowContext(ctx, `SELECT (SELECT value FROM sync_metadata WHERE key='usage_change_journal_version'), (SELECT value FROM sync_metadata WHERE key='usage_history_token')`).Scan(&version, &before))
-	require.Equal(t, "3", version)
+	require.Equal(t, fmt.Sprint(usageChangeJournalVersionPG), version)
 	require.NotEmpty(t, before)
 	_, err = store.pg.ExecContext(ctx, `INSERT INTO sessions(id,machine,project,agent) VALUES('history-token','machine','project','codex')`)
 	require.NoError(t, err)
@@ -577,4 +578,39 @@ func TestUsageJournalUpgradesHistoryToken(t *testing.T) {
 	var rolledBack string
 	require.NoError(t, store.pg.QueryRowContext(ctx, `SELECT value FROM sync_metadata WHERE key='usage_history_token'`).Scan(&rolledBack))
 	require.Equal(t, after, rolledBack)
+}
+
+func TestUsageHistoryCheckpoints(t *testing.T) {
+	_, syncer, _ := newUsageJournalFixture(t)
+	ctx := t.Context()
+	_, err := syncer.pg.ExecContext(ctx, `INSERT INTO sessions(id, machine, project, agent) VALUES ('checkpoint', 'device', 'project', 'claude')`)
+	require.NoError(t, err)
+	var revision int64
+	var token string
+	require.NoError(t, syncer.pg.QueryRowContext(ctx, `SELECT r.value::bigint, t.value FROM sync_metadata r, sync_metadata t WHERE r.key='usage_change_revision' AND t.key='usage_history_token'`).Scan(&revision, &token))
+	current, missing, err := usageHistoryCheckpoints(ctx, syncer.pg, revision, revision+1)
+	require.NoError(t, err)
+	require.Equal(t, token, current)
+	require.Empty(t, missing)
+	tx, err := syncer.pg.BeginTx(ctx, nil)
+	require.NoError(t, err)
+	_, err = tx.ExecContext(ctx, `UPDATE sessions SET updated_at=clock_timestamp() WHERE id='checkpoint'`)
+	require.NoError(t, err)
+	_, err = tx.ExecContext(ctx, `SET CONSTRAINTS ALL IMMEDIATE`)
+	require.NoError(t, err)
+	_, pending, err := usageHistoryCheckpoints(ctx, tx, revision, revision+1)
+	require.NoError(t, err)
+	require.NotEmpty(t, pending)
+	require.NoError(t, tx.Rollback())
+	current, missing, err = usageHistoryCheckpoints(ctx, syncer.pg, revision, revision+1)
+	require.NoError(t, err)
+	require.Equal(t, token, current)
+	require.Empty(t, missing)
+	for range 130 {
+		_, err = syncer.pg.ExecContext(ctx, `UPDATE sessions SET updated_at=clock_timestamp() WHERE id='checkpoint'`)
+		require.NoError(t, err)
+	}
+	var count int
+	require.NoError(t, syncer.pg.QueryRowContext(ctx, `SELECT count(*) FROM sync_metadata WHERE key LIKE 'usage_history_checkpoint:%'`).Scan(&count))
+	require.Equal(t, 128, count)
 }

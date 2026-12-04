@@ -3,10 +3,21 @@ package storage
 import (
 	"encoding/json/jsontext"
 	"errors"
+	"strconv"
+	"strings"
 	"time"
 
 	"go.kenn.io/agentsview/internal/jsonutil"
 )
+
+// ParseUsagePosition returns zero when a position belongs to another archive generation.
+func ParseUsagePosition(stored, databaseID string) (int64, error) {
+	id, generation, ok := strings.Cut(stored, ":")
+	if !ok || generation != databaseID {
+		return 0, nil
+	}
+	return strconv.ParseInt(id, 10, 64)
+}
 
 // PushOptions controls a single replica push. The zero value is an
 // incremental push with generation-wide vector reconciliation.
@@ -33,6 +44,12 @@ type PushOptions struct {
 	// when FullVectors is set or the push runs (or is promoted to run) full, so
 	// reset recovery and backfills keep generation-wide reconciliation.
 	ScopeVectorsToChangedSessions bool
+	// SkipIfUnchanged marks a push a watcher change triggered. When the
+	// archive holds nothing new for the replica, a ClickHouse push then
+	// writes nothing and leaves upkeep that does not depend on local
+	// changes, such as repricing and machine labels, to the next push
+	// without it. PostgreSQL ignores it.
+	SkipIfUnchanged bool
 	// LastReconciledVectorGeneration is the replica generation id the
 	// caller last reconciled generation-wide. When a scoped push resolves
 	// a different active generation id, the vector phase promotes itself

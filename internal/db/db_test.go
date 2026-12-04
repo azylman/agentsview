@@ -30,6 +30,27 @@ import (
 	"go.kenn.io/agentsview/internal/parser"
 )
 
+func TestStartCwdMigrationLeavesExistingRowsUnknown(t *testing.T) {
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "archive.db")
+	d, err := Open(ctx, path)
+	require.NoError(t, err)
+	insertSession(t, d, "existing", "project", func(s *Session) { s.Cwd = "/work/later" })
+	require.NoError(t, d.Close())
+	legacy, err := sql.Open("sqlite3", path)
+	require.NoError(t, err)
+	_, err = legacy.ExecContext(ctx, `ALTER TABLE sessions DROP COLUMN start_cwd`)
+	require.NoError(t, err)
+	require.NoError(t, legacy.Close())
+	migrated, err := Open(ctx, path)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, migrated.Close()) })
+	var start, cwd string
+	require.NoError(t, migrated.getReader().QueryRowContext(ctx, `SELECT start_cwd, cwd FROM sessions WHERE id = 'existing'`).Scan(&start, &cwd))
+	assert.Empty(t, start)
+	assert.Equal(t, "/work/later", cwd)
+}
+
 func reflectedFieldValue(v any, name string) reflect.Value {
 	rv := reflect.ValueOf(v)
 	if rv.Kind() == reflect.Pointer {
@@ -520,10 +541,10 @@ func TestCloseWriterKeepsReadersServing(t *testing.T) {
 }
 
 func insertSession(
-	t *testing.T, d *DB, id, project string,
+	tb testing.TB, d *DB, id, project string,
 	opts ...func(*Session),
 ) {
-	t.Helper()
+	tb.Helper()
 	s := Session{
 		ID:           id,
 		Project:      project,
@@ -534,7 +555,7 @@ func insertSession(
 	for _, opt := range opts {
 		opt(&s)
 	}
-	require.NoError(t, d.UpsertSession(t.Context(), s), "insertSession %s", id)
+	require.NoError(tb, d.UpsertSession(tb.Context(), s), "insertSession %s", id)
 }
 
 // updateSignals is a helper that updates session signal columns
@@ -549,9 +570,9 @@ func updateSignals(
 
 // insertMessages is a helper that inserts messages and fails
 // the test on error.
-func insertMessages(t *testing.T, d *DB, msgs ...Message) {
-	t.Helper()
-	require.NoError(t, d.InsertMessages(t.Context(), msgs), "insertMessages")
+func insertMessages(tb testing.TB, d *DB, msgs ...Message) {
+	tb.Helper()
+	require.NoError(tb, d.InsertMessages(tb.Context(), msgs), "insertMessages")
 }
 
 // userMsg creates a user message with the given content.
@@ -629,10 +650,10 @@ func requireCanceledErr(t *testing.T, err error) {
 }
 
 // requireFTS skips the test if FTS is not available.
-func requireFTS(t *testing.T, d *DB) {
-	t.Helper()
-	if !d.HasFTS(t.Context()) {
-		t.Skip("no FTS support")
+func requireFTS(tb testing.TB, d *DB) {
+	tb.Helper()
+	if !d.HasFTS(tb.Context()) {
+		tb.Skip("no FTS support")
 	}
 }
 
@@ -646,11 +667,11 @@ func requireSessionExists(t *testing.T, d *DB, id string) *Session {
 }
 
 // requireSessionGone asserts that a session does not exist.
-func requireSessionGone(t *testing.T, d *DB, id string) {
-	t.Helper()
-	s, err := d.GetSession(t.Context(), id)
-	require.NoError(t, err, "GetSession %q", id)
-	require.Nil(t, s, "session %q should be gone", id)
+func requireSessionGone(tb testing.TB, d *DB, id string) {
+	tb.Helper()
+	s, err := d.GetSession(tb.Context(), id)
+	require.NoError(tb, err, "GetSession %q", id)
+	require.Nil(tb, s, "session %q should be gone", id)
 }
 
 func TestOpenCreatesFile(t *testing.T) {
@@ -848,6 +869,7 @@ func TestUpgradeExportSchemaInPlaceOnlyAddsExportIdentitySchema(t *testing.T) {
 	path := filepath.Join(dir, "test.db")
 	d := testDBAtPath(t, path, "schema-only upgrade db")
 	insertSession(t, d, "schema-only", "project")
+	require.NoError(t, d.InsertCursorUsageEvents(t.Context(), []CursorUsageEvent{{OccurredAt: "2026-07-28T10:00:00Z", Model: "a", OutputTokens: 7}}))
 	requireNoError(t, d.Close(), "close schema-only upgrade db")
 
 	conn, err := sql.Open("sqlite3", path)
@@ -858,9 +880,15 @@ func TestUpgradeExportSchemaInPlaceOnlyAddsExportIdentitySchema(t *testing.T) {
 			user_message_count = 1,
 			is_automated = 1
 		WHERE id = 'schema-only';
+		ALTER TABLE sessions DROP COLUMN start_cwd;
 		DELETE FROM archive_metadata;
 		ALTER TABLE project_identity_observations DROP COLUMN checkout_state;
 		DROP TABLE remote_skipped_files;
+		DROP TABLE cursor_account_polls;
+		DROP INDEX idx_cursor_usage_events_account_time;
+		ALTER TABLE cursor_usage_events DROP COLUMN account_user_id;
+		ALTER TABLE cursor_usage_events DROP COLUMN account_polled_at;
+		ALTER TABLE cursor_usage_events DROP COLUMN conversation_id;
 		DROP TABLE session_project_identity_snapshots;
 	`)
 	requireNoError(t, err, "prepare schema-only upgrade fixture")
@@ -875,6 +903,9 @@ func TestUpgradeExportSchemaInPlaceOnlyAddsExportIdentitySchema(t *testing.T) {
 	conn, err = sql.Open("sqlite3", path)
 	requireNoError(t, err, "reopen schema-only upgrade fixture")
 	defer conn.Close()
+	var folder string
+	require.NoError(t, conn.QueryRowContext(t.Context(), `SELECT start_cwd FROM sessions WHERE id='schema-only'`).Scan(&folder))
+	assert.Empty(t, folder)
 	var isAutomated int
 	requireNoError(t, conn.QueryRowContext(t.Context(),
 		`SELECT is_automated FROM sessions WHERE id = 'schema-only'`,
@@ -906,6 +937,17 @@ func TestUpgradeExportSchemaInPlaceOnlyAddsExportIdentitySchema(t *testing.T) {
 		  AND trim(value) != ''
 	`).Scan(&metadataCount), "read initialized export metadata")
 	assert.Equal(t, 3, metadataCount)
+	var tokens int
+	var account, stamp, conversation string
+	require.NoError(t, conn.QueryRowContext(t.Context(), `SELECT output_tokens, account_user_id, account_polled_at, conversation_id FROM cursor_usage_events WHERE model='a'`).Scan(&tokens, &account, &stamp, &conversation))
+	assert.Equal(t, 7, tokens)
+	assert.Empty(t, account)
+	assert.Empty(t, stamp)
+	assert.Empty(t, conversation)
+	require.NoError(t, conn.QueryRowContext(t.Context(), `SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'cursor_account_polls'`).Scan(&tableCount))
+	assert.Equal(t, 1, tableCount)
+	require.NoError(t, conn.QueryRowContext(t.Context(), `SELECT count(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_cursor_account_polls_hour'`).Scan(&tableCount))
+	assert.Equal(t, 1, tableCount)
 }
 
 func TestUpgradeExportSchemaInPlaceRejectsUnrelatedSchemaGap(t *testing.T) {
@@ -1146,11 +1188,13 @@ func TestOpenAcceptsArchiveUserVersion111(t *testing.T) {
 
 func TestArchiveResyncState(t *testing.T) {
 	for _, tc := range []struct {
-		name                                      string
-		version                                   int
-		pending, repair, archiveOnly, needs, full bool
+		name                                                string
+		version                                             int
+		pending, repair, archiveOnly, needs, full, additive bool
 	}{
 		{name: "current", version: dataVersion},
+		{name: "additive", version: dataVersion - 1, additive: true},
+		{name: "additive with pending scope", version: dataVersion - 1, additive: true, pending: true, needs: true},
 		{name: "data stale", version: 129, needs: true, full: true},
 		{name: "scoped version", version: dataVersion - 1, needs: true},
 		{name: "scoped pending", version: dataVersion, pending: true, needs: true},
@@ -1158,7 +1202,11 @@ func TestArchiveResyncState(t *testing.T) {
 		{name: "archive only", version: dataVersion - 1, archiveOnly: true, needs: true, full: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			t.Cleanup(InstallDataVersionScopesForTest(map[int][]parser.AgentType{dataVersion: {parser.AgentClaude}}))
+			scopes := map[int][]parser.AgentType{dataVersion: {parser.AgentClaude}}
+			if tc.additive {
+				scopes[dataVersion] = []parser.AgentType{}
+			}
+			t.Cleanup(InstallDataVersionScopesForTest(scopes))
 			d := testDB(t)
 			require.NoError(t, d.Update(t.Context(), func(tx *sql.Tx) error {
 				_, err := tx.ExecContext(t.Context(), fmt.Sprintf("PRAGMA user_version=%d", tc.version))
@@ -1178,10 +1226,11 @@ func TestArchiveResyncState(t *testing.T) {
 			}
 			path := d.Path()
 			require.NoError(t, d.Close())
-			needs, full, err := ArchiveResyncState(t.Context(), path)
+			needs, full, repair, err := ArchiveResyncState(t.Context(), path)
 			require.NoError(t, err)
 			assert.Equal(t, tc.needs, needs)
 			assert.Equal(t, tc.full, full)
+			assert.Equal(t, tc.repair, repair)
 		})
 	}
 }
@@ -3151,8 +3200,11 @@ func TestGetSessionFull(t *testing.T) {
 			Outcome:            "unknown",
 			OutcomeConfidence:  "low",
 			CreatedAt:          got.CreatedAt,
+			// Reads carry the stored relationship provenance.
+			relationshipInferred:         new(false),
+			storedParserRelationshipType: new(""),
 		}
-		if diff := cmp.Diff(want, got); diff != "" {
+		if diff := cmp.Diff(want, got, cmp.AllowUnexported(Session{})); diff != "" {
 			assert.Failf(t, "GetSessionFull mismatch", "(-want +got):\n%s", diff)
 		}
 	})
@@ -3175,8 +3227,11 @@ func TestGetSessionFull(t *testing.T) {
 			Outcome:            "unknown",
 			OutcomeConfidence:  "low",
 			CreatedAt:          got.CreatedAt,
+			// Reads carry the stored relationship provenance.
+			relationshipInferred:         new(false),
+			storedParserRelationshipType: new(""),
 		}
-		if diff := cmp.Diff(want, got); diff != "" {
+		if diff := cmp.Diff(want, got, cmp.AllowUnexported(Session{})); diff != "" {
 			assert.Failf(t, "GetSessionFull mismatch", "(-want +got):\n%s", diff)
 		}
 	})
@@ -4806,6 +4861,20 @@ func TestFTSBackfill(t *testing.T) {
 	assert.Equal(t, "s1", page.Results[0].SessionID, "result session_id")
 }
 
+func TestCheckFTSModuleLoadsDoesNotReadContent(t *testing.T) {
+	d := testDB(t)
+	requireFTS(t, d)
+	w := d.getWriter()
+	// Make any content scan fail, while leaving the FTS index available.
+	_, err := w.Exec(t.Context(), `DROP VIEW message_search_content;
+		CREATE VIEW message_search_content AS SELECT * FROM missing_content`)
+	require.NoError(t, err)
+	_, err = w.Exec(t.Context(), "SELECT 1 FROM messages_fts LIMIT 1")
+	require.Error(t, err)
+	require.NoError(t, d.checkFTSModuleLoads(t.Context(), w))
+	assert.True(t, d.HasFTS(t.Context()), "FTS index should remain available without the content view")
+}
+
 func TestOpenRejectsArchiveWhoseFTSModuleIsUnavailable(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "archive.db")
 	d, err := Open(t.Context(), path)
@@ -4842,12 +4911,51 @@ func TestOpenRejectsArchiveWhoseFTSModuleIsUnavailable(t *testing.T) {
 }
 
 func TestOpenConfiguresWALJournalSizeLimit(t *testing.T) {
-	d := testDB(t)
+	d, err := Open(t.Context(), filepath.Join(t.TempDir(), "test.db"))
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, d.Close()) })
 
 	var got int64
-	err := d.getWriter().QueryRow(t.Context(), "PRAGMA journal_size_limit").Scan(&got)
+	err = d.getWriter().QueryRow(t.Context(), "PRAGMA journal_size_limit").Scan(&got)
 	requireNoError(t, err, "PRAGMA journal_size_limit")
 	assert.Equal(t, int64(walJournalSizeLimitBytes), got)
+}
+
+func TestCanceledWriterShrinksReusedWAL(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "test.db")
+	d, err := Open(t.Context(), path)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, d.Close()) })
+
+	w := d.getWriter()
+	_, err = w.Exec(t.Context(), "PRAGMA wal_autocheckpoint=0")
+	require.NoError(t, err)
+	_, err = w.Exec(t.Context(), "CREATE TABLE wal_size_test (data BLOB)")
+	require.NoError(t, err)
+	_, err = w.Exec(t.Context(), "INSERT INTO wal_size_test VALUES (zeroblob(?))", 403*1024*1024)
+	require.NoError(t, err)
+	info, err := os.Stat(path + "-wal")
+	require.NoError(t, err)
+	require.Greater(t, info.Size(), int64(walJournalSizeLimitBytes))
+
+	_, err = w.Exec(t.Context(), "PRAGMA wal_checkpoint(PASSIVE)")
+	require.NoError(t, err)
+	cancelWriterTransaction(t, d)
+	_, err = w.Exec(t.Context(), "INSERT INTO wal_size_test VALUES (x'01')")
+	require.NoError(t, err)
+	info, err = os.Stat(path + "-wal")
+	require.NoError(t, err)
+	assert.LessOrEqual(t, info.Size(), int64(walJournalSizeLimitBytes))
+}
+
+func cancelWriterTransaction(t *testing.T, d *DB) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(t.Context())
+	tx, err := d.getWriter().BeginTx(ctx, nil)
+	require.NoError(t, err)
+	_, err = tx.ExecContext(ctx, "CREATE TEMP TABLE canceled_write_test (value INTEGER)")
+	require.NoError(t, err)
+	cancel()
 }
 
 func TestCheckpointWALTruncate(t *testing.T) {
@@ -5217,6 +5325,151 @@ func TestCloseConnectionsBlocksConcurrentReopen(t *testing.T) {
 	s, err := d.GetSession(t.Context(), "s1")
 	require.NoError(t, err, "GetSession after Reopen")
 	assert.NotNil(t, s, "session s1 missing after Reopen")
+}
+
+func TestPauseReadsHoldsQueriesAcrossCloseAndReopen(t *testing.T) {
+	d := testDB(t)
+	insertSession(t, d, "s1", "proj")
+
+	closed := make(chan struct{})
+	allowReopen := make(chan struct{})
+	swapDone := make(chan error, 1)
+	go func() {
+		swapDone <- d.WithArchiveSwap(t.Context(), func(swap *ArchiveSwap) error {
+			if err := swap.Close(t.Context()); err != nil {
+				return err
+			}
+			close(closed)
+			<-allowReopen
+			return swap.Reopen()
+		})
+	}()
+
+	<-closed
+
+	// A read whose context cancels while paused must unblock with context.Canceled
+	// instead of waiting or reporting sql: database is closed.
+	canceledCtx, cancel := context.WithCancel(t.Context())
+	cancel()
+	_, err := d.GetSession(canceledCtx, "s1")
+	require.ErrorIs(t, err, context.Canceled)
+
+	// A live read blocks while connections are closed and completes against the
+	// replacement pool as soon as Reopen installs it.
+	type readResult struct {
+		session *Session
+		err     error
+	}
+	readDone := make(chan readResult, 1)
+	go func() {
+		s, readErr := d.GetSession(t.Context(), "s1")
+		readDone <- readResult{session: s, err: readErr}
+	}()
+
+	select {
+	case res := <-readDone:
+		require.Failf(t, "read returned while paused", "session=%v err=%v", res.session, res.err)
+	case <-time.After(100 * time.Millisecond): //nolint:kennlint // deadlinetest: absence check; read must remain paused until Reopen installs the new pool
+	}
+
+	close(allowReopen)
+	select {
+	case err := <-swapDone:
+		require.NoError(t, err, "WithArchiveSwap")
+	case <-time.After(5 * time.Second):
+		require.Fail(t, "WithArchiveSwap did not complete")
+	}
+
+	select {
+	case res := <-readDone:
+		require.NoError(t, res.err, "GetSession after Reopen")
+		require.NotNil(t, res.session)
+		assert.Equal(t, "s1", res.session.ID)
+	case <-time.After(5 * time.Second):
+		require.Fail(t, "paused read did not wake after Reopen")
+	}
+}
+
+func TestWithArchiveSwapDoesNotDeadlockPreviewOrWriteLockedReaders(t *testing.T) {
+	d := testDB(t)
+	ctx := t.Context()
+	seedReclassificationSession(t, d, "wt-1", "archive.example", "/worktrees/service/app", "branch")
+
+	draft := WorktreeReclassificationDraft{
+		Machine:    "archive.example",
+		PathPrefix: "/worktrees/service",
+		Project:    "service",
+		Enabled:    true,
+	}
+
+	closed := make(chan struct{})
+	allowReopen := make(chan struct{})
+	swapDone := make(chan error, 1)
+	go func() {
+		swapDone <- d.WithArchiveSwap(ctx, func(swap *ArchiveSwap) error {
+			if err := swap.Close(ctx); err != nil {
+				return err
+			}
+			close(closed)
+			<-allowReopen
+			return swap.Reopen()
+		})
+	}()
+
+	<-closed
+
+	type previewResult struct {
+		preview WorktreeReclassificationPreview
+		err     error
+	}
+	previewDone := make(chan previewResult, 1)
+	go func() {
+		p, err := d.PreviewWorktreeReclassification(ctx, draft)
+		previewDone <- previewResult{preview: p, err: err}
+	}()
+
+	// InsertMissingModelPricing acquires db.mu and reads via db.getReader();
+	// because WithArchiveSwap holds db.mu for the entire paused window, it
+	// blocks on db.mu rather than entering paused reads while holding db.mu.
+	pricingDone := make(chan error, 1)
+	go func() {
+		pricingDone <- d.InsertMissingModelPricing(ctx, []ModelPricing{{
+			ModelPattern: "swap-regression-model",
+		}})
+	}()
+
+	select {
+	case res := <-previewDone:
+		require.Failf(t, "preview returned while swap paused reads", "preview=%+v err=%v", res.preview, res.err)
+	case err := <-pricingDone:
+		require.Failf(t, "write-locked reader returned while swap held db.mu", "err=%v", err)
+	case <-time.After(100 * time.Millisecond): //nolint:kennlint // deadlinetest: absence check; concurrent preview and write-locked reader must wait without returning early or deadlocking
+	}
+
+	close(allowReopen)
+
+	select {
+	case err := <-swapDone:
+		require.NoError(t, err, "WithArchiveSwap")
+	case <-time.After(5 * time.Second):
+		require.Fail(t, "WithArchiveSwap stalled waiting for concurrent preview or write-locked reader")
+	}
+
+	select {
+	case res := <-previewDone:
+		require.NoError(t, res.err, "PreviewWorktreeReclassification")
+		assert.Equal(t, 1, res.preview.MatchedSessions)
+		assert.Equal(t, 1, res.preview.UpdatedSessions)
+	case <-time.After(5 * time.Second):
+		require.Fail(t, "PreviewWorktreeReclassification did not complete after Reopen")
+	}
+
+	select {
+	case err := <-pricingDone:
+		require.NoError(t, err, "InsertMissingModelPricing")
+	case <-time.After(5 * time.Second):
+		require.Fail(t, "InsertMissingModelPricing did not complete after WithArchiveSwap")
+	}
 }
 
 func TestCloseWriterWaitsForInFlightWriterQuery(t *testing.T) {
@@ -5623,13 +5876,35 @@ func TestCopyModelPricingFromRollsBackParentWhenBandCopyFails(t *testing.T) {
 }
 
 func TestCopySessionMetadataFrom_PreservesCursorUsageEvents(t *testing.T) {
+	t.Run("old source without account columns", func(t *testing.T) {
+		ctx := t.Context()
+		path := filepath.Join(t.TempDir(), "source.db")
+		src := testDBAtPath(t, path, "source")
+		event := CursorUsageEvent{OccurredAt: "2026-07-28T10:00:00Z", Model: "a"}
+		require.NoError(t, src.InsertCursorUsageEvents(ctx, []CursorUsageEvent{event}))
+		require.NoError(t, src.Close())
+		raw, err := sql.Open("sqlite3", path)
+		require.NoError(t, err)
+		_, err = raw.ExecContext(ctx, `DROP INDEX idx_cursor_usage_events_account_time; ALTER TABLE cursor_usage_events DROP COLUMN account_user_id; ALTER TABLE cursor_usage_events DROP COLUMN account_polled_at; ALTER TABLE cursor_usage_events DROP COLUMN conversation_id; DROP TABLE cursor_account_polls`)
+		require.NoError(t, err)
+		require.NoError(t, raw.Close())
+		dst := testDB(t)
+		require.NoError(t, dst.CopySessionMetadataFrom(ctx, path))
+		var account, polled, conversation string
+		require.NoError(t, dst.Reader().QueryRowContext(ctx, `SELECT account_user_id, account_polled_at, conversation_id FROM cursor_usage_events WHERE dedup_key=?`, CursorUsageEventDedupKey(event)).Scan(&account, &polled, &conversation))
+		assert.Empty(t, account)
+		assert.Empty(t, polled)
+		assert.Empty(t, conversation)
+	})
+
 	dir := t.TempDir()
 	ctx := t.Context()
 
 	srcPath := filepath.Join(dir, "src.db")
 	srcDB := testDBAtPath(t, srcPath, "src")
-	require.NoError(t, srcDB.InsertCursorUsageEvents(ctx, []CursorUsageEvent{
+	events := []CursorUsageEvent{
 		{
+			ConversationID:   "conversation-a",
 			OccurredAt:       "2026-05-14T10:05:00Z",
 			Model:            "claude-4.6-opus-high-thinking",
 			Kind:             "USAGE_EVENT_KIND_USAGE_BASED",
@@ -5641,7 +5916,6 @@ func TestCopySessionMetadataFrom_PreservesCursorUsageEvents(t *testing.T) {
 			CursorTokenFee:   money.MustParseDollars("0.0332"),
 			UserID:           "152683922",
 			UserEmail:        "member@example.com",
-			DedupKey:         "first",
 		},
 		{
 			OccurredAt:     "2026-05-15T11:15:00Z",
@@ -5654,13 +5928,15 @@ func TestCopySessionMetadataFrom_PreservesCursorUsageEvents(t *testing.T) {
 			UserID:         "777",
 			UserEmail:      "next@example.com",
 			IsHeadless:     true,
-			DedupKey:       "second",
 		},
 		{
 			Agent: "grok", OccurredAt: "2026-11-04T13:00:00Z",
 			InputTokens: 12, DedupKey: "xai:item-a",
 		},
-	}), "InsertCursorUsageEvents src")
+	}
+	require.NoError(t, srcDB.InsertCursorUsageEvents(ctx, events), "InsertCursorUsageEvents src")
+	stamp := time.Date(2026, 5, 16, 0, 0, 0, 0, time.UTC)
+	require.NoError(t, srcDB.RecordCursorAccountPoll(ctx, map[string][]string{"12": {CursorUsageEventDedupKey(events[0])}}, stamp, []CursorAccountHour{{UserID: "12", Start: time.Date(2026, 5, 14, 10, 0, 0, 0, time.UTC)}}))
 	wantFingerprint, err := srcDB.CursorUsageEventFingerprint(ctx)
 	require.NoError(t, err, "CursorUsageEventFingerprint src")
 	require.NoError(t, srcDB.CloseConnections(ctx), "CloseConnections src")
@@ -5674,7 +5950,6 @@ func TestCopySessionMetadataFrom_PreservesCursorUsageEvents(t *testing.T) {
 		Model:      "stale-model",
 		Kind:       "USAGE_EVENT_KIND_USAGE_BASED",
 		Charged:    money.MustParseDollars("0.99"),
-		DedupKey:   "stale",
 	}}), "InsertCursorUsageEvents dst")
 
 	require.NoError(t, dstDB.CopySessionMetadataFrom(t.Context(), srcPath), "CopySessionMetadataFrom")
@@ -5686,6 +5961,16 @@ func TestCopySessionMetadataFrom_PreservesCursorUsageEvents(t *testing.T) {
 	require.NoError(t, err, "CursorUsageEventFingerprint dst")
 	assert.Equal(t, wantFingerprint, gotFingerprint,
 		"final metadata copy should preserve cursor usage rows verbatim")
+	var account, polled string
+	require.NoError(t, dstDB.Reader().QueryRowContext(ctx, `SELECT account_user_id, account_polled_at FROM cursor_usage_events WHERE dedup_key=?`, CursorUsageEventDedupKey(events[0])).Scan(&account, &polled))
+	var conversation string
+	require.NoError(t, dstDB.Reader().QueryRowContext(ctx, `SELECT conversation_id FROM cursor_usage_events WHERE dedup_key=?`, CursorUsageEventDedupKey(events[0])).Scan(&conversation))
+	assert.Equal(t, "conversation-a", conversation)
+	assert.Equal(t, "12", account)
+	assert.Equal(t, "2026-05-16T00:00:00.000000Z", polled)
+	require.NoError(t, dstDB.Reader().QueryRowContext(ctx, `SELECT account_user_id, polled_at FROM cursor_account_polls`).Scan(&account, &polled))
+	assert.Equal(t, "12", account)
+	assert.Equal(t, "2026-05-16T00:00:00.000000Z", polled)
 }
 
 func TestCopyOrphanedDataFrom(t *testing.T) {
@@ -6850,6 +7135,7 @@ func TestCopySyncStateFrom_OnlyCopiesDurableKeys(t *testing.T) {
 
 	srcPath := filepath.Join(dir, "src.db")
 	srcDB := testDBAtPath(t, srcPath, "src")
+	require.NoError(t, srcDB.SetSyncState(t.Context(), CursorAttributionPendingPrefix+"since=,until=", "2026-10-31T00:00:00Z,2026-11-30T22:59:59.999Z,2026-11-30T23:00:00Z"))
 	require.NoError(t, srcDB.SetSyncState(t.Context(), "pg_push_marker_id", "marker-123"),
 		"seed source marker")
 	require.NoError(t, srcDB.SetSyncState(t.Context(), "artifact_origin_id", "laptop-a1b2c3"),
@@ -6882,6 +7168,10 @@ func TestCopySyncStateFrom_OnlyCopiesDurableKeys(t *testing.T) {
 
 	err := dstDB.CopySyncStateFrom(t.Context(), srcPath)
 	require.NoError(t, err, "CopySyncStateFrom")
+
+	gotPending, err := dstDB.GetSyncState(t.Context(), CursorAttributionPendingPrefix+"since=,until=")
+	require.NoError(t, err)
+	assert.Equal(t, "2026-10-31T00:00:00Z,2026-11-30T22:59:59.999Z,2026-11-30T23:00:00Z", gotPending)
 
 	gotMarker, err := dstDB.GetSyncState(t.Context(), "pg_push_marker_id")
 	require.NoError(t, err, "GetSyncState pg_push_marker_id")
@@ -9880,4 +10170,38 @@ func TestSessionGroupColumnsMigrateWithoutLosingRuns(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, session)
 	assert.Equal(t, "job-a", session.GroupKey)
+}
+
+func TestGetSessionForIncrementalUsageTargets(t *testing.T) {
+	type usageRow struct {
+		role     string
+		thinking bool
+		usage    string
+		subtype  string
+	}
+	for _, tc := range []struct {
+		name               string
+		rows               []usageRow
+		pending, reasoning *int
+	}{
+		{"reasoning after reply", []usageRow{{"user", false, "", ""}, {"assistant", false, "", ""}, {"assistant", true, "", ""}}, new(1), new(2)},
+		{"reply after reasoning", []usageRow{{"user", false, "", ""}, {"assistant", true, "", ""}, {"assistant", false, "", ""}}, new(2), nil},
+		{"newest has usage", []usageRow{{"user", false, "", ""}, {"assistant", false, "", ""}, {"assistant", true, "{}", ""}}, new(1), nil},
+		{"orphan tool result", []usageRow{{"user", false, "", ""}, {"assistant", false, "", ""}, {"user", false, "", "tool_result"}}, new(1), nil},
+		{"user boundary", []usageRow{{"assistant", false, "", ""}, {"user", false, "", ""}}, nil, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := testDB(t)
+			path := "/tmp/usage-target.jsonl"
+			require.NoError(t, d.UpsertSession(t.Context(), Session{ID: "target", Agent: "codex", FilePath: &path}))
+			for i, row := range tc.rows {
+				_, err := d.getWriter().Exec(t.Context(), `INSERT INTO messages (session_id, ordinal, role, content, content_length, has_thinking, token_usage, source_subtype) VALUES (?, ?, ?, '', 0, ?, ?, ?)`, "target", i, row.role, row.thinking, row.usage, row.subtype)
+				require.NoError(t, err)
+			}
+			info, ok := d.GetSessionForIncremental(t.Context(), path, "codex")
+			require.True(t, ok)
+			assert.Equal(t, tc.pending, info.PendingUsageOrdinal)
+			assert.Equal(t, tc.reasoning, info.NewestReasoningUsageOrdinal)
+		})
+	}
 }

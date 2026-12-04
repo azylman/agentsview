@@ -96,16 +96,16 @@ func (s *Server) registerPushRoutes() {
 // daemon-side debug.log progress logger is composed by the caller. An error
 // body carries push_started, so a watch client can keep a --full request
 // that no push started.
-func runPushStream[T any](
+func runPushStream(
 	hctx huma.Context,
-	run func(progress, phase func(T)) (any, error),
+	run func(progress, phase func(storage.PushProgress)) (storage.PushResult, error),
 ) {
 	if strings.Contains(hctx.Header("Accept"), "text/event-stream") {
 		if sse, ok := newHumaSSEStream(hctx); ok {
-			send := newPushProgressStreamSender(func(p T) {
+			send := newPushProgressStreamSender(func(p storage.PushProgress) {
 				sse.SendJSON("progress", p)
 			})
-			result, err := run(send, func(p T) {
+			result, err := run(send, func(p storage.PushProgress) {
 				sse.SendJSON("progress", p)
 			})
 			if err != nil {
@@ -135,8 +135,8 @@ func runPushStream[T any](
 type pushErrorResponse struct {
 	Error string `json:"error"`
 	// PushStarted is false when the client should ask for --full again: the
-	// push failed before it recorded a full push the mirror could resume, and
-	// the request did not rebuild the archive, which makes every mirror push
+	// push failed before it recorded a full push the replica could resume, and
+	// the request did not rebuild the archive, which makes every replica push
 	// in full on its own.
 	PushStarted bool `json:"push_started"`
 }
@@ -155,8 +155,8 @@ func logPushPhase(name, phase string) {
 }
 
 // composePushProgress fans one progress report out to each non-nil callback.
-func composePushProgress[P any](fns ...func(P)) func(P) {
-	return func(p P) {
+func composePushProgress(fns ...func(storage.PushProgress)) func(storage.PushProgress) {
+	return func(p storage.PushProgress) {
 		for _, fn := range fns {
 			if fn != nil {
 				fn(p)
@@ -171,6 +171,7 @@ type daemonPushInput struct {
 
 type daemonPushRequest struct {
 	Full            bool     `json:"full"`
+	NoSourceSync    bool     `json:"no_source_sync,omitzero" doc:"Copy committed archive changes without scanning source files. Full pushes and stale archives still synchronise sources."`
 	Projects        []string `json:"projects,omitempty"`
 	ExcludeProjects []string `json:"exclude_projects,omitempty"`
 	// Replica is the remote target a replica push writes to. Omitted, the
@@ -275,9 +276,19 @@ func (s *Server) replicaPushTarget(
 	return target.Target, nil
 }
 
+func (req daemonPushRequest) validateArchiveCopyScope() error {
+	if req.NoSourceSync && (req.WatchBatch != nil || req.WatchRecovery != nil) {
+		return errors.New("no_source_sync cannot be combined with a watch scope")
+	}
+	return nil
+}
+
 func validatePushWatchScope(
 	ctx context.Context, req daemonPushRequest, cfg config.Config,
 ) error {
+	if err := req.validateArchiveCopyScope(); err != nil {
+		return err
+	}
 	if req.WatchBatch == nil {
 		if req.WatchRecovery != nil {
 			return errors.New("watch recovery requires a watch batch")
@@ -430,6 +441,13 @@ func (p *pushTurn) take(ctx context.Context, onWait func()) (func(), error) {
 	}
 }
 
+type pushSyncScope struct {
+	full         bool
+	noSourceSync bool
+	batch        *syncpkg.WatchBatch
+	recovery     *syncpkg.WatchRecoveryScope
+}
+
 // syncThenRunForPush brings the local archive current and then runs the push
 // work. The push runs after the sync, not under its lock: watcher and periodic
 // syncs keep writing the archive while a long push copies it, and each push
@@ -443,22 +461,25 @@ func (p *pushTurn) take(ctx context.Context, onWait func()) (func(), error) {
 // after that report need not ask for --full again. Before the work it
 // waits for any running sync and flushes deferred signal recomputes, so the
 // push copies settled sessions.
+// connect, when set, runs once the push has its turn and before its sync, so
+// an unreachable replica fails before discovery and the file scan, and a push
+// waiting for its turn holds no replica connection.
 // An error from before work runs is a storage.PushNotStartedError.
 //
 // Full and stale-archive pushes are archive-scale: with the worker-backed
 // resync runner wired they route the rebuild through the worker (matching
 // /api/v1/resync and the pre-session-sync resync) instead of running an
 // in-process resync in the long-lived daemon. A validated batch on a current
-// archive applies only its bounded changed scope. Requests without a batch
+// archive applies only its bounded changed scope. Archive notifications copy
+// committed rows without scanning sources. Other requests without a batch
 // run a normal sync. Without a runner (tests, remote-mode-less setups), full
 // and stale cases keep the in-process resync.
 func (s *Server) syncThenRunForPush(
 	ctx context.Context,
 	engine *syncpkg.Engine,
 	local *db.DB,
-	full bool,
-	watchBatch *syncpkg.WatchBatch,
-	watchRecovery *syncpkg.WatchRecoveryScope,
+	scope pushSyncScope,
+	connect func(context.Context) error,
 	onPhase func(phase string),
 	work func(forceFull bool) error,
 ) error {
@@ -470,12 +491,17 @@ func (s *Server) syncThenRunForPush(
 		return storage.PushNotStartedError{Err: err}
 	}
 	defer endTurn()
+	if connect != nil {
+		if err := connect(ctx); err != nil {
+			return storage.PushNotStartedError{Err: err}
+		}
+	}
 	startDatabaseID, err := local.GetDatabaseID(ctx)
 	if err != nil {
 		return storage.PushNotStartedError{Err: err}
 	}
 	forceFull, incomplete, err := s.syncForPush(
-		ctx, engine, local, full, watchBatch, watchRecovery,
+		ctx, engine, local, scope,
 	)
 	rebuilt, idErr := archiveRebuiltSince(ctx, local, startDatabaseID)
 	if idErr != nil {
@@ -553,22 +579,23 @@ func (s *Server) syncForPush(
 	ctx context.Context,
 	engine *syncpkg.Engine,
 	local *db.DB,
-	full bool,
-	watchBatch *syncpkg.WatchBatch,
-	watchRecovery *syncpkg.WatchRecoveryScope,
+	scope pushSyncScope,
 ) (forceFull bool, incomplete, err error) {
-	if watchBatch != nil && !full && !local.NeedsResync() {
+	if scope.noSourceSync && !scope.full && !local.NeedsResync() {
+		return false, nil, nil
+	}
+	if scope.batch != nil && !scope.full && !local.NeedsResync() {
 		stats, err := engine.SyncWatchBatchThenRun(
-			ctx, *watchBatch, watchRecovery, func() error { return nil },
+			ctx, *scope.batch, scope.recovery, func() error { return nil },
 		)
 		if err == nil {
 			err = requireProcessingComplete(stats)
 		}
 		return false, nil, err
 	}
-	if s.localResyncRunner == nil || (!full && !local.NeedsResync()) {
-		currentArchive := !full && !local.NeedsResync()
-		stats, err := engine.SyncThenRun(ctx, full, nil,
+	if s.localResyncRunner == nil || (!scope.full && !local.NeedsResync()) {
+		currentArchive := !scope.full && !local.NeedsResync()
+		stats, err := engine.SyncThenRun(ctx, scope.full, nil,
 			func(f bool) error {
 				forceFull = f
 				return nil
@@ -664,7 +691,7 @@ func (s *Server) humaReplicaPush(
 	return &huma.StreamResponse{Body: func(hctx huma.Context) {
 		runPushStream(hctx, func(
 			streamProgress, streamPhase func(storage.PushProgress),
-		) (any, error) {
+		) (storage.PushResult, error) {
 			onProgress := composePushProgress(
 				newReplicaPushProgressLogger(name), streamProgress,
 			)
@@ -701,26 +728,30 @@ func (s *Server) humaReplicaPush(
 			}
 			defer session.Close()
 			var result storage.PushResult
-			err := s.syncThenRunForPush(
-				pushCtx, engine, local, body.Full, body.WatchBatch, body.WatchRecovery,
-				reportPhase,
-				func(forceFull bool) error {
-					var err error
-					result, err = session.Push(pushCtx, storage.PushOptions{
-						Full:             forceFull,
-						RewriteUnchanged: body.Full,
-						ScopeVectorsToChangedSessions: body.
-							ScopeVectorsToChangedSessions,
-						LastReconciledVectorGeneration: body.
-							LastReconciledVectorGeneration,
-					}, onProgress)
-					// The replica records a full push only once the copy starts.
-					if err != nil && stage != archivepush.StagePush {
-						return storage.PushNotStartedError{Err: err}
-					}
-					return err
-				},
-			)
+			// The push reuses the connection session.Open makes.
+			err := s.syncThenRunForPush(pushCtx, engine, local, pushSyncScope{
+				full: body.Full, noSourceSync: body.NoSourceSync,
+				batch: body.WatchBatch, recovery: body.WatchRecovery,
+			}, session.Open, reportPhase, func(forceFull bool) error {
+				var err error
+				result, err = session.Push(pushCtx, storage.PushOptions{
+					Full:             forceFull,
+					RewriteUnchanged: body.Full,
+					// Only a push for a change the watcher saw carries a
+					// batch or a copy-only request; its startup and
+					// interval pushes do not.
+					SkipIfUnchanged: body.WatchBatch != nil || body.NoSourceSync,
+					ScopeVectorsToChangedSessions: body.
+						ScopeVectorsToChangedSessions,
+					LastReconciledVectorGeneration: body.
+						LastReconciledVectorGeneration,
+				}, onProgress)
+				// The replica records a full push only once the copy starts.
+				if err != nil && stage != archivepush.StagePush {
+					return storage.PushNotStartedError{Err: err}
+				}
+				return err
+			})
 			return result, err
 		})
 	}}, nil

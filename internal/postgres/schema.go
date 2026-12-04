@@ -3,6 +3,7 @@ package postgres
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"errors"
 	"fmt"
 	"log"
@@ -71,6 +72,7 @@ const commitLinksDDL = `
 CREATE TABLE IF NOT EXISTS commit_links (
     session_id TEXT NOT NULL, sha TEXT NOT NULL,
     branch TEXT NOT NULL, subject TEXT NOT NULL, repository TEXT NOT NULL,
+    origin TEXT NOT NULL DEFAULT '',
     message_ordinal INTEGER NOT NULL, call_index INTEGER NOT NULL, tool_use_id TEXT NOT NULL,
     committed_at TEXT NOT NULL, turn_ordinal INTEGER, turn_text TEXT NOT NULL,
     project TEXT NOT NULL, retained BOOLEAN NOT NULL, PRIMARY KEY(session_id,sha)
@@ -95,6 +97,7 @@ const retainedCommitLinksDDL = `
 CREATE TABLE IF NOT EXISTS retained_commit_links (
     source_archive_id TEXT NOT NULL, session_id TEXT NOT NULL, sha TEXT NOT NULL,
     branch TEXT NOT NULL, subject TEXT NOT NULL, repository TEXT NOT NULL,
+    origin TEXT NOT NULL DEFAULT '',
     message_ordinal INTEGER NOT NULL, call_index INTEGER NOT NULL, tool_use_id TEXT NOT NULL,
     committed_at TEXT NOT NULL, PRIMARY KEY(source_archive_id,session_id,sha)
 );
@@ -147,6 +150,10 @@ CREATE TABLE IF NOT EXISTS sessions (
     user_message_count INT NOT NULL DEFAULT 0,
     parent_session_id  TEXT,
     parser_parent_session_id TEXT,
+    external_parent_session_id TEXT,
+    parser_relationship_type TEXT,
+    relationship_inferred BOOLEAN NOT NULL DEFAULT FALSE,
+    spawn_linked       BOOLEAN NOT NULL DEFAULT FALSE,
     relationship_type  TEXT NOT NULL DEFAULT '',
     total_output_tokens INT NOT NULL DEFAULT 0,
     peak_context_tokens INT NOT NULL DEFAULT 0,
@@ -489,6 +496,7 @@ CREATE TABLE IF NOT EXISTS source_worktree_project_mappings (
     original_project  TEXT NOT NULL DEFAULT '',
     enabled           BOOLEAN NOT NULL DEFAULT TRUE,
     updated_at        TEXT NOT NULL DEFAULT '',
+    pattern           TEXT NOT NULL DEFAULT '',
     PRIMARY KEY (source_archive_id, machine, path_prefix)
 );
 
@@ -541,6 +549,10 @@ CREATE INDEX IF NOT EXISTS idx_tool_calls_session
 
 CREATE INDEX IF NOT EXISTS idx_tool_calls_session_category
     ON tool_calls (session_id, category);
+
+CREATE INDEX IF NOT EXISTS idx_tool_calls_subagent
+    ON tool_calls (subagent_session_id)
+    WHERE subagent_session_id IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS tool_result_events (
     id                        BIGSERIAL PRIMARY KEY,
@@ -1124,19 +1136,30 @@ func migrateAccountUsageCountersPG(ctx context.Context, db pgProjectIdentityExec
 func EnsureSchema(
 	ctx context.Context, db *sql.DB, schema string,
 ) error {
+	_, err := ensureSchemaPG(ctx, db, schema)
+	return err
+}
+
+// ensureSchemaPG is EnsureSchema that also reports whether every optional
+// setup step succeeded. A step that failed, for example for lack of a
+// privilege, may succeed on a later push.
+func ensureSchemaPG(
+	ctx context.Context, db *sql.DB, schema string,
+) (optional bool, err error) {
 	start := time.Now()
+	optional = true
 	quoted, err := quoteIdentifier(schema)
 	if err != nil {
-		return fmt.Errorf("invalid schema name: %w", err)
+		return false, fmt.Errorf("invalid schema name: %w", err)
 	}
 	if err := CheckDataVersionCompat(ctx, db); err != nil {
-		return err
+		return false, err
 	}
 	step := time.Now()
 	if _, err := db.ExecContext(ctx,
 		"CREATE SCHEMA IF NOT EXISTS "+quoted,
 	); err != nil {
-		return fmt.Errorf("creating pg schema: %w", err)
+		return false, fmt.Errorf("creating pg schema: %w", err)
 	}
 	log.Printf(
 		"pg schema: create schema step completed in %s",
@@ -1144,17 +1167,17 @@ func EnsureSchema(
 	)
 	step = time.Now()
 	if _, err := db.ExecContext(ctx, coreDDL); err != nil {
-		return fmt.Errorf("creating pg tables: %w", err)
+		return false, fmt.Errorf("creating pg tables: %w", err)
 	}
-	ensureFrustrationCountsPG(ctx, db)
+	optional = ensureFrustrationCountsPG(ctx, db) && optional
 	if _, err := db.ExecContext(ctx, frictionDDL); err != nil {
-		return fmt.Errorf("creating pg friction tables: %w", err)
+		return false, fmt.Errorf("creating pg friction tables: %w", err)
 	}
 	if _, err := db.ExecContext(ctx, frictionReviewDDL); err != nil {
-		return fmt.Errorf("creating pg friction review tables: %w", err)
+		return false, fmt.Errorf("creating pg friction review tables: %w", err)
 	}
 	if err := ensureRawIngestSchemaPG(ctx, db); err != nil {
-		return err
+		return false, err
 	}
 	log.Printf(
 		"pg schema: core DDL step completed in %s",
@@ -1170,26 +1193,26 @@ func EnsureSchema(
 		"model_pricing_bands",
 	)
 	if err != nil {
-		return err
+		return false, err
 	}
 	log.Printf(
 		"pg schema: loaded existing columns in %s",
 		time.Since(step).Round(time.Millisecond),
 	)
 	if err := migrateMoneyColumnsPG(ctx, db, existingColumns); err != nil {
-		return err
+		return false, err
 	}
 	if err := migrateAccountUsageCountersPG(ctx, db); err != nil {
-		return err
+		return false, err
 	}
 	if err := migratePricingLayoutPG(ctx, db); err != nil {
-		return err
+		return false, err
 	}
 	step = time.Now()
 	tokenCoverageColumnsAdded := false
 	addedColumns, err := ensureColumns(ctx, db, existingColumns, alters)
 	if err != nil {
-		return err
+		return false, err
 	}
 	for _, column := range addedColumns {
 		switch column {
@@ -1205,12 +1228,12 @@ func EnsureSchema(
 		len(addedColumns),
 	)
 	if err := repairLegacySourceMissingDeletionPG(ctx, db); err != nil {
-		return err
+		return false, err
 	}
 	step = time.Now()
 	remoteScrubbed, err := scrubProjectIdentityGitRemoteCredentialsPG(ctx, db)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if remoteScrubbed {
 		log.Printf(
@@ -1229,12 +1252,12 @@ func EnsureSchema(
 		`CREATE INDEX IF NOT EXISTS idx_sessions_termination_status
 		 ON sessions(termination_status)`,
 	); err != nil {
-		return fmt.Errorf(
+		return false, fmt.Errorf(
 			"creating idx_sessions_termination_status: %w", err,
 		)
 	}
 	if err := dedupeStoredDialoguePG(ctx, db); err != nil {
-		return err
+		return false, err
 	}
 	log.Printf(
 		"pg schema: dialogue deduplication step completed in %s",
@@ -1242,10 +1265,10 @@ func EnsureSchema(
 	)
 	step = time.Now()
 	if err := createMissingPreparationIndexesPG(ctx, db); err != nil {
-		return err
+		return false, err
 	}
 	if err := createPartialIndexesPG(ctx, db); err != nil {
-		return err
+		return false, err
 	}
 	log.Printf(
 		"pg schema: partial indexes step completed in %s",
@@ -1254,7 +1277,7 @@ func EnsureSchema(
 	step = time.Now()
 	filled, err := fillMessageUsageCountersPG(ctx, db)
 	if err != nil {
-		return err
+		return false, err
 	}
 	log.Printf(
 		"pg schema: message usage counter backfill completed in %s"+
@@ -1263,7 +1286,7 @@ func EnsureSchema(
 	)
 	step = time.Now()
 	if err := backfillIsAutomatedPG(ctx, db); err != nil {
-		return err
+		return false, err
 	}
 	log.Printf(
 		"pg schema: automated-session backfill step completed in %s",
@@ -1271,6 +1294,7 @@ func EnsureSchema(
 	)
 	step = time.Now()
 	if err := createContentSearchIndexesPG(ctx, db); err != nil {
+		optional = false
 		log.Printf("pg schema: content search indexes unavailable, search will scan: %v", err)
 	}
 	log.Printf(
@@ -1278,6 +1302,7 @@ func EnsureSchema(
 		time.Since(step).Round(time.Millisecond),
 	)
 	if _, err := ensureVectorBaseSchemaPG(ctx, db); err != nil {
+		optional = false
 		log.Printf("pg schema: vector schema setup failed: %v", err)
 	}
 	step = time.Now()
@@ -1285,10 +1310,10 @@ func EnsureSchema(
 		ctx, db, tokenCoverageColumnsAdded,
 	)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if !runRepair {
-		ensureUsageChangeJournalPG(ctx, db)
+		optional = ensureUsageChangeJournalPG(ctx, db) && optional
 		log.Printf(
 			"pg schema: token coverage repair check completed"+
 				" in %s (repair skipped)",
@@ -1298,7 +1323,7 @@ func EnsureSchema(
 			"pg schema: EnsureSchema completed in %s",
 			time.Since(start).Round(time.Millisecond),
 		)
-		return nil
+		return optional, nil
 	}
 	log.Printf(
 		"pg schema: token coverage repair check completed"+
@@ -1307,7 +1332,7 @@ func EnsureSchema(
 	)
 	step = time.Now()
 	if err := backfillTokenCoverageFlags(ctx, db); err != nil {
-		return err
+		return false, err
 	}
 	log.Printf(
 		"pg schema: token coverage backfill step completed in %s",
@@ -1315,9 +1340,9 @@ func EnsureSchema(
 	)
 	step = time.Now()
 	if err := markTokenCoverageRepairDone(ctx, db); err != nil {
-		return err
+		return false, err
 	}
-	ensureUsageChangeJournalPG(ctx, db)
+	optional = ensureUsageChangeJournalPG(ctx, db) && optional
 	log.Printf(
 		"pg schema: token coverage repair marker stored in %s",
 		time.Since(step).Round(time.Millisecond),
@@ -1326,7 +1351,7 @@ func EnsureSchema(
 		"pg schema: EnsureSchema completed in %s",
 		time.Since(start).Round(time.Millisecond),
 	)
-	return nil
+	return optional, nil
 }
 
 var preparationIndexesPG = []struct{ name, ddl string }{
@@ -1367,58 +1392,11 @@ func createMissingPreparationIndexesPG(ctx context.Context, pg *sql.DB) error {
 // createPartialIndexesPG creates partial indexes on the PG schema.
 // Idempotent via IF NOT EXISTS.
 func createPartialIndexesPG(ctx context.Context, db pgSessionExecer) error {
-	indexes := []string{
-		`CREATE INDEX IF NOT EXISTS idx_sessions_raw_group ON sessions(raw_group_id) WHERE raw_group_id <> ''`,
-		// Match SQLite's bounded Activity terminal-event lookup, including
-		// completions that outlive a session's ended_at metadata.
-		`CREATE INDEX IF NOT EXISTS idx_tool_result_events_terminal
-		 ON tool_result_events(session_id, timestamp)
-		 WHERE source = 'tool_execution'
-		   AND status IN ('completed', 'errored')
-		   AND timestamp IS NOT NULL`,
-		`CREATE INDEX IF NOT EXISTS idx_sessions_cwd
-		 ON sessions(cwd) WHERE cwd != ''`,
-		`CREATE INDEX IF NOT EXISTS idx_sessions_project_git_branch
-		 ON sessions(project, git_branch) WHERE git_branch != ''`,
-		`CREATE INDEX IF NOT EXISTS idx_messages_compact_boundary
-		 ON messages(session_id, ordinal) WHERE is_compact_boundary = TRUE`,
-		`CREATE INDEX IF NOT EXISTS idx_messages_sidechain
-		 ON messages(session_id) WHERE is_sidechain = TRUE`,
-		`CREATE INDEX IF NOT EXISTS idx_messages_source_uuid
-		 ON messages(source_uuid) WHERE source_uuid != ''`,
-		`CREATE INDEX IF NOT EXISTS idx_messages_usage_covering
-		 ON messages(timestamp, session_id, ordinal, model,
-		             claude_message_id, claude_request_id)
-		 WHERE token_usage != ''
-		   AND model != ''
-		   AND model != '<synthetic>'`,
-		// idx_messages_usage_counters_missing finds the rows
-		// backfillMessageUsageCountersPG fills. Push writes the counters,
-		// so the index stays empty unless an older binary pushes.
-		`CREATE INDEX IF NOT EXISTS idx_messages_usage_counters_missing
-		 ON messages(session_id, ordinal)
-		 WHERE usage_output_tokens IS NULL`,
-		`CREATE INDEX IF NOT EXISTS idx_messages_activity_timestamp
-		 ON messages(timestamp, session_id, ordinal)
-		 WHERE timestamp IS NOT NULL`,
-		`CREATE INDEX IF NOT EXISTS idx_sessions_has_secret
-		 ON sessions(secret_leak_count) WHERE secret_leak_count > 0`,
-		// idx_sessions_labels backs the label filter's array containment,
-		// SQLite probes the session_labels primary key (session_id, label).
-		`CREATE INDEX IF NOT EXISTS idx_sessions_labels
-		 ON sessions USING GIN (labels)`,
-		// idx_tool_calls_file_path backs the cross-session Recent Edits feed.
-		// Created here, after the file_path column migration, mirroring the
-		// SQLite partial index so legacy schemas migrate cleanly.
-		`CREATE INDEX IF NOT EXISTS idx_tool_calls_file_path
-		 ON tool_calls(file_path) WHERE file_path IS NOT NULL`,
-		// idx_messages_session_role backs the dense-flow unit-range boundary
-		// fetch (user ordinals by session), mirroring the SQLite index.
-		`CREATE INDEX IF NOT EXISTS idx_messages_session_role
-		 ON messages(session_id, role)`,
-	}
-	for _, ddl := range indexes {
-		if _, err := db.ExecContext(ctx, ddl); err != nil {
+	for _, index := range partialIndexesPG {
+		if index.name == "idx_sessions_termination_status" {
+			continue
+		}
+		if _, err := db.ExecContext(ctx, index.ddl); err != nil {
 			return fmt.Errorf("creating PG index: %w", err)
 		}
 	}
@@ -1428,6 +1406,23 @@ func createPartialIndexesPG(ctx context.Context, db pgSessionExecer) error {
 		return fmt.Errorf("dropping legacy PG usage index: %w", err)
 	}
 	return nil
+}
+
+type toolSearchIndexPG struct{ name, table, expression string }
+
+var toolSearchIndexesPG = []toolSearchIndexPG{
+	{"idx_tool_calls_input_trgm", "tool_calls", "input_json"},
+	{"idx_tool_calls_result_trgm", "tool_calls", "result_content"},
+	{"idx_tool_result_events_content_trgm", "tool_result_events", "content"},
+}
+
+func pgTrgmSchema(ctx context.Context, pg hostedQuerier) (string, error) {
+	var schema string
+	err := pg.QueryRowContext(ctx, `SELECT n.nspname FROM pg_extension e JOIN pg_namespace n ON n.oid=e.extnamespace WHERE e.extname='pg_trgm'`).Scan(&schema)
+	if err != nil {
+		return "", err
+	}
+	return quoteIdentifier(schema)
 }
 
 // createContentSearchIndexesPG accelerates content, dialogue, and thinking
@@ -1441,11 +1436,7 @@ func createContentSearchIndexesPG(ctx context.Context, pg interface {
 	if _, err := pg.ExecContext(ctx, `CREATE EXTENSION IF NOT EXISTS pg_trgm`); err != nil {
 		return err
 	}
-	var extSchema string
-	if err := pg.QueryRowContext(ctx, `SELECT n.nspname FROM pg_extension e JOIN pg_namespace n ON n.oid=e.extnamespace WHERE e.extname='pg_trgm'`).Scan(&extSchema); err != nil {
-		return err
-	}
-	quotedExt, err := quoteIdentifier(extSchema)
+	quotedExt, err := pgTrgmSchema(ctx, pg)
 	if err != nil {
 		return err
 	}
@@ -1462,6 +1453,131 @@ func createContentSearchIndexesPG(ctx context.Context, pg interface {
 	// Existing content indexes may still have fastupdate enabled.
 	_, err = pg.ExecContext(ctx, `ALTER INDEX idx_messages_content_trgm SET (fastupdate = off)`)
 	return err
+}
+
+// BuildToolSearchIndexes installs or repairs the optional tool-text indexes.
+// Without extension installation, pg_trgm must already be in public.
+func BuildToolSearchIndexes(ctx context.Context, pg *sql.DB, schema string, installExtension bool) error {
+	complete, err := createMissingToolSearchIndexesPG(ctx, pg, schema, installExtension)
+	if err != nil {
+		return err
+	}
+	if !complete {
+		return errors.New("tool search indexes are unavailable or another build is running")
+	}
+	return nil
+}
+
+func createMissingToolSearchIndexesPG(ctx context.Context, pg *sql.DB, schema string, installExtension bool) (complete bool, err error) {
+	quotedSchema, err := quoteIdentifier(schema)
+	if err != nil {
+		return false, err
+	}
+	ext, err := pgTrgmSchema(ctx, pg)
+	if errors.Is(err, sql.ErrNoRows) {
+		if !installExtension {
+			return false, nil
+		}
+		version, versionErr := sessionVersionColumnPG(ctx, pg)
+		if versionErr != nil {
+			return false, versionErr
+		}
+		if version == "crdb_internal_mvcc_timestamp" {
+			return false, nil
+		}
+		if _, err := pg.ExecContext(ctx, `CREATE EXTENSION IF NOT EXISTS pg_trgm`); err != nil {
+			return false, err
+		}
+		ext, err = pgTrgmSchema(ctx, pg)
+	}
+	if err != nil {
+		return false, err
+	}
+	if !installExtension && ext != `"public"` {
+		return false, nil
+	}
+	if ready, err := toolSearchIndexesReady(ctx, pg, schema); err != nil || ready {
+		return ready, err
+	}
+	conn, err := pg.Conn(ctx)
+	if err != nil {
+		return false, err
+	}
+	defer conn.Close()
+	const lockSQL = `hashtextextended('agentsview-tool-indexes:' || $1, 0)`
+	var locked bool
+	if err = conn.QueryRowContext(ctx, `SELECT pg_try_advisory_lock(`+lockSQL+`)`, schema).Scan(&locked); err != nil {
+		return false, err
+	}
+	if !locked {
+		return false, nil
+	}
+	defer func() {
+		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		var unlocked bool
+		unlockErr := conn.QueryRowContext(cleanupCtx, `SELECT pg_advisory_unlock(`+lockSQL+`)`, schema).Scan(&unlocked)
+		if unlockErr != nil || !unlocked {
+			_ = conn.Raw(func(any) error { return driver.ErrBadConn })
+			if err == nil {
+				err = fmt.Errorf("unlock tool search indexes: %w", errors.Join(unlockErr, errors.New("advisory unlock failed")))
+				complete = false
+			}
+		}
+	}()
+	for _, index := range toolSearchIndexesPG {
+		ready, err := toolSearchIndexReady(ctx, conn, schema, index)
+		if err != nil {
+			return false, err
+		}
+		if ready {
+			continue
+		}
+		if _, err = conn.ExecContext(ctx, `DROP INDEX CONCURRENTLY IF EXISTS `+quotedSchema+`.`+index.name); err != nil {
+			return false, err
+		}
+		if _, err = conn.ExecContext(ctx, fmt.Sprintf(`CREATE INDEX CONCURRENTLY IF NOT EXISTS %s ON %s.%s USING gin (%s %s.gin_trgm_ops) WITH (fastupdate = off)`, index.name, quotedSchema, index.table, index.expression, ext)); err != nil {
+			return false, err
+		}
+	}
+	return toolSearchIndexesReady(ctx, conn, schema)
+}
+
+func toolSearchIndexesReady(ctx context.Context, db hostedQuerier, schema string) (bool, error) {
+	ready := true
+	for _, index := range toolSearchIndexesPG {
+		valid, err := toolSearchIndexReady(ctx, db, schema, index)
+		if err != nil {
+			return false, err
+		}
+		ready = ready && valid
+	}
+	return ready, nil
+}
+
+func toolSearchIndexReady(ctx context.Context, db hostedQuerier, schema string, index toolSearchIndexPG) (bool, error) {
+	var valid, matches bool
+	err := db.QueryRowContext(ctx, `SELECT i.indisvalid,
+		COALESCE(am.amname = 'gin' AND tbl.relname = $3 AND a.attname = $4
+		AND i.indnkeyatts = 1 AND i.indnatts = 1 AND i.indpred IS NULL
+		AND i.indexprs IS NULL AND opc.opcname = 'gin_trgm_ops', FALSE)
+		FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+		JOIN pg_index i ON i.indexrelid = c.oid
+		JOIN pg_class tbl ON tbl.oid = i.indrelid
+		JOIN pg_am am ON am.oid = c.relam
+		LEFT JOIN pg_attribute a ON a.attrelid = tbl.oid AND a.attnum = i.indkey[0]
+		LEFT JOIN pg_opclass opc ON opc.oid = i.indclass[0]
+		WHERE n.nspname = $1 AND c.relname = $2`, schema, index.name, index.table, index.expression).Scan(&valid, &matches)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if !matches {
+		return false, fmt.Errorf("index %s has a different definition", index.name)
+	}
+	return valid, nil
 }
 
 // backfillIsAutomatedPG corrects stale automation verdicts. Per-row
@@ -2334,7 +2450,7 @@ func CheckSchemaCompat(
 	}
 
 	_, err = db.ExecContext(ctx,
-		`SELECT source_display_name, source_deleted_at, deletion_cause, source_trash_includes_codex_pages, owner_marker
+		`SELECT source_display_name, source_deleted_at, deletion_cause, source_trash_includes_codex_pages, owner_marker, external_parent_session_id, parser_relationship_type, relationship_inferred, spawn_linked
 		 FROM sessions LIMIT 0`)
 	if err != nil {
 		return fmt.Errorf(
@@ -2604,7 +2720,7 @@ func CheckSchemaCompat(
 	}
 	_, err = db.ExecContext(ctx,
 		`SELECT source_archive_id, machine, path_prefix, layout, project,
-			original_project, enabled, updated_at
+			pattern, original_project, enabled, updated_at
 		 FROM source_worktree_project_mappings LIMIT 0`)
 	if err != nil {
 		return fmt.Errorf(
@@ -2643,6 +2759,12 @@ func checkPushSchemaCompat(ctx context.Context, db *sql.DB) error {
 	if err != nil {
 		return fmt.Errorf(
 			"sessions table missing friction columns: %w", err)
+	}
+	if _, err = db.ExecContext(ctx, `SELECT origin FROM commit_links LIMIT 0`); err != nil {
+		return fmt.Errorf("commit_links table missing origin column: %w", err)
+	}
+	if _, err = db.ExecContext(ctx, `SELECT origin FROM retained_commit_links LIMIT 0`); err != nil {
+		return fmt.Errorf("retained_commit_links table missing origin column: %w", err)
 	}
 	return nil
 }

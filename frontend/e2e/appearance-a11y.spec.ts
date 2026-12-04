@@ -731,3 +731,71 @@ test("the codex-cloud status tooltip follows its trigger and wraps long paths at
   // A long path wraps inside the bubble instead of running past its edge.
   expect(overflow).toBeLessThanOrEqual(0);
 });
+
+test.describe("Named kit-ui themes", () => {
+  function rootToken(page: Page, name: string): Promise<string> {
+    return page.evaluate(
+      (token) => getComputedStyle(document.documentElement).getPropertyValue(token).trim(),
+      name,
+    );
+  }
+
+  function kitTheme(page: Page): Promise<string | null> {
+    return page.evaluate(() => document.documentElement.getAttribute("data-kit-theme"));
+  }
+
+  test("the default look stays unthemed across theme toggles", async ({ page }) => {
+    await page.addInitScript(() => localStorage.setItem("theme", "light"));
+    const sp = new SessionsPage(page);
+    await sp.goto();
+
+    expect(await kitTheme(page)).toBeNull();
+    expect(await rootToken(page, "--bg-primary")).toBe("#f0f0ee");
+
+    await page.getByRole("button", { name: "Toggle theme" }).click();
+    await expect(page.locator("html")).toHaveClass(/\bdark\b/);
+    expect(await kitTheme(page)).toBeNull();
+    expect(await rootToken(page, "--bg-primary")).toBe("#000");
+
+    // Dark transcript cards stay lifted at or above --bg-surface, while code
+    // blocks sit recessed darker than their parent assistant cards.
+    const root = page.locator("html");
+    const bgSurface = await resolvedColor(root, "--bg-surface");
+    const assistantBg = await resolvedColor(root, "--assistant-bg");
+    const toolBg = await resolvedColor(root, "--tool-bg");
+    const codeBg = await resolvedColor(root, "--code-bg");
+    expect(luminance(assistantBg)).toBeGreaterThanOrEqual(luminance(bgSurface));
+    expect(luminance(toolBg)).toBeGreaterThanOrEqual(luminance(assistantBg));
+    expect(luminance(codeBg)).toBeLessThan(luminance(assistantBg));
+  });
+
+  test("a selected quiet theme keeps the app's teal, fonts, and selection ink", async ({
+    page,
+  }) => {
+    await page.addInitScript(() => {
+      localStorage.setItem("theme", "light");
+      // kit-ui's theme store restores the theme name from this key.
+      localStorage.setItem("theme-name", "quiet");
+    });
+    const sp = new SessionsPage(page);
+    await sp.goto();
+
+    expect(await kitTheme(page)).toBe("quiet");
+    // Quiet's own surface, so themes.css is part of the bundle.
+    expect(await rootToken(page, "--bg-primary")).toBe("#f7f8fa");
+    expect(await rootToken(page, "--accent-teal")).toBe("#0d9488");
+    expect(await rootToken(page, "--font-sans")).toMatch(/^"Inter"/);
+    expect(await rootToken(page, "--font-mono")).toMatch(/^"JetBrains Mono"/);
+    const ink = await page.evaluate(() => ({
+      text: getComputedStyle(document.body).color,
+      selection: getComputedStyle(document.body, "::selection").color,
+    }));
+    expect(ink.selection).toBe(ink.text);
+
+    await page.getByRole("button", { name: "Toggle theme" }).click();
+    await expect(page.locator("html")).toHaveClass(/\bdark\b/);
+    expect(await kitTheme(page)).toBe("quiet");
+    expect(await rootToken(page, "--bg-primary")).toBe("#151618");
+    expect(await rootToken(page, "--accent-teal")).toBe("#2dd4bf");
+  });
+});

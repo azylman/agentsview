@@ -6,6 +6,8 @@ import (
 	"log"
 	"math"
 	"reflect"
+	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -21,6 +23,12 @@ const ingestionWaitBudget = 2 * time.Second
 
 // readFlushMinGap is the shortest time between syncs started for readers.
 const readFlushMinGap = time.Second
+
+// readLiveHold is how long an archive read keeps the watcher at its live
+// interval, as an open web UI does. A burst of reads then finds changes
+// synced in the background and skips the catch-up wait; only the first read
+// after a quiet stretch waits.
+const readLiveHold = 2 * time.Minute
 
 // collectionPaused is the gap that keeps background polling from running.
 const collectionPaused = time.Duration(math.MaxInt64)
@@ -39,8 +47,7 @@ type daemonIngestion struct {
 	// load rebuilds the configuration the same way daemon startup and the
 	// sync workers do: defaults, config file, environment, then serve flags.
 	load func() (config.Config, error)
-
-	cfg atomic.Pointer[config.Config]
+	cfg  atomic.Pointer[config.Config]
 	// syncInterval is shared by every watcher generation, so a shorter
 	// interval requested by the server survives provider reloads. While
 	// nothing holds it, the watcher syncs at the background interval.
@@ -51,16 +58,17 @@ type daemonIngestion struct {
 	// one runs it when the pause ends.
 	scheduled func(context.Context)
 
-	// applyMu serializes reloads. Each reload reads the saved configuration
-	// under it, so the last one to run applies the latest settings.
+	// applyMu serializes applications of saved settings.
 	applyMu sync.Mutex
 	// mu guards the fields below.
-	mu           sync.Mutex
-	watchers     *ingestionWatchers
-	dispatchOpen bool
-	live         *liveActivity
-	stopped      bool
-	applying     sync.WaitGroup
+	mu              sync.Mutex
+	watchers        *ingestionWatchers
+	watchersStarted bool
+	pendingRetries  []agentsync.WatchBatch
+	dispatchOpen    bool
+	live            *liveActivity
+	stopped         bool
+	applying        sync.WaitGroup
 	// paused holds watcher dispatch and polling after client inactivity. The
 	// watcher stays attached and keeps collecting changed paths.
 	paused bool
@@ -74,8 +82,21 @@ type daemonIngestion struct {
 	missedScheduled bool
 	catchup         chan struct{}
 	catchupDeadline time.Time
-	lastCatchup     time.Time
-	liveEnabled     bool
+	// catchupBudget is how long readers wait on a catch-up they share.
+	catchupBudget time.Duration
+	lastCatchup   time.Time
+	liveEnabled   bool
+	// readHold is how long a read keeps the live interval held. The hold
+	// lasts until readHoldUntil; readHoldTimer releases it after that.
+	readHold        time.Duration
+	readHoldUntil   time.Time
+	readHoldTimer   *time.Timer
+	readHoldRelease func()
+	// startWatchersFn overrides startWatchers in tests to synchronize watcher
+	// installation with concurrent startup or foreground syncs.
+	startWatchersFn    func(config.Config) *ingestionWatchers
+	catchupOnOpen      bool
+	skipStartupCatchup bool
 }
 
 // ingestionWatchers is one generation of change detection for a fixed
@@ -104,16 +125,96 @@ func newDaemonIngestion(
 	idleTracker *server.IdleTracker,
 	load func() (config.Config, error),
 ) *daemonIngestion {
-	d := &daemonIngestion{
-		ctx:         ctx,
-		engine:      engine,
-		database:    database,
-		idleTracker: idleTracker,
-		load:        load,
-	}
-	d.cfg.Store(&cfg)
+	d := newDaemonIngestionDeferred(ctx, cfg, engine, database, idleTracker, load)
+	d.watchersStarted = true
 	d.watchers = d.startWatchers(cfg)
 	return d
+}
+
+// newDaemonIngestionDeferred constructs daemonIngestion without running the
+// recursive filesystem watch walk before HTTP listen. Call StartWatchers after
+// the HTTP server is ready.
+func newDaemonIngestionDeferred(
+	ctx context.Context,
+	cfg config.Config,
+	engine *agentsync.Engine,
+	database *db.DB,
+	idleTracker *server.IdleTracker,
+	load func() (config.Config, error),
+) *daemonIngestion {
+	d := &daemonIngestion{
+		ctx:           ctx,
+		engine:        engine,
+		database:      database,
+		idleTracker:   idleTracker,
+		load:          load,
+		readHold:      readLiveHold,
+		catchupBudget: ingestionWaitBudget,
+	}
+	d.cfg.Store(&cfg)
+	return d
+}
+
+// StartWatchers registers filesystem watchers and unwatched-root polling in the
+// background so recursive directory walks never delay HTTP readiness.
+func (d *daemonIngestion) StartWatchers() {
+	d.mu.Lock()
+	if d.stopped || d.watchersStarted {
+		d.mu.Unlock()
+		return
+	}
+	finish, ok := d.idleTracker.BeginWork()
+	if !ok {
+		d.mu.Unlock()
+		return
+	}
+	d.watchersStarted = true
+	d.mu.Unlock()
+	d.applying.Go(func() {
+		defer finish()
+		d.applyMu.Lock()
+		defer d.applyMu.Unlock()
+		d.mu.Lock()
+		if d.stopped || d.watchers != nil {
+			d.mu.Unlock()
+			return
+		}
+		d.mu.Unlock()
+		startFn := d.startWatchers
+		if d.startWatchersFn != nil {
+			startFn = d.startWatchersFn
+		}
+		watchers := startFn(d.Config())
+		d.mu.Lock()
+		if d.stopped || d.watchers != nil {
+			d.mu.Unlock()
+			watchers.stop()
+			return
+		}
+		// Queue a catch-up full sync once watch registration finishes so files
+		// written after a directory was scanned and before its watch attached
+		// are not missed. When startup has not yet opened dispatch, defer the
+		// queue until OpenWatcherDispatch so an incomplete/aborted startup pass
+		// is not overwritten before status is observed.
+		if !d.skipStartupCatchup {
+			if d.dispatchOpen {
+				watchers.queueRetry(agentsync.WatchBatch{FullSync: true})
+			} else {
+				d.catchupOnOpen = true
+			}
+		}
+		d.installWatchersLocked(watchers, false)
+		d.mu.Unlock()
+	})
+}
+
+// SkipDeferredWatcherCatchup prevents the post-registration catch-up batch from
+// overwriting an incomplete or aborted startup sync's status when dispatch opens.
+func (d *daemonIngestion) SkipDeferredWatcherCatchup() {
+	d.mu.Lock()
+	d.skipStartupCatchup = true
+	d.catchupOnOpen = false
+	d.mu.Unlock()
 }
 
 // SyncIntervalOverride returns the override that can shorten the minimum
@@ -134,7 +235,11 @@ func (d *daemonIngestion) OpenWatcherDispatch() {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.dispatchOpen = true
-	if !d.paused {
+	if d.catchupOnOpen && !d.skipStartupCatchup && d.watchers != nil {
+		d.catchupOnOpen = false
+		d.watchers.queueRetry(agentsync.WatchBatch{FullSync: true})
+	}
+	if !d.paused && d.watchers != nil {
 		d.watchers.openDispatch()
 	}
 }
@@ -143,6 +248,13 @@ func (d *daemonIngestion) OpenWatcherDispatch() {
 func (d *daemonIngestion) QueueWatchRetry(batch agentsync.WatchBatch) {
 	d.mu.Lock()
 	watchers := d.watchers
+	if watchers == nil {
+		if !d.stopped {
+			d.pendingRetries = append(d.pendingRetries, batch)
+		}
+		d.mu.Unlock()
+		return
+	}
 	d.mu.Unlock()
 	watchers.queueRetry(batch)
 }
@@ -162,6 +274,9 @@ func (d *daemonIngestion) FlushPending(ctx context.Context) error {
 	d.mu.Unlock()
 	if stopped {
 		return errIngestionStopped
+	}
+	if watchers == nil {
+		return nil
 	}
 	return watchers.flushPending(ctx)
 }
@@ -242,12 +357,17 @@ func (d *daemonIngestion) Suspend() {
 		return
 	}
 	d.paused, d.pending = true, true
-	d.watchers.pauseDispatch()
+	if d.watchers != nil {
+		d.watchers.pauseDispatch()
+	}
 }
 
 // EnsureFresh brings the archive up to date for a reader. It ends an idle
 // pause, and while the background interval is holding changes back it syncs
-// them first. Readers share one catch-up and its wait deadline.
+// them first. Readers share one catch-up and its wait deadline. Each read
+// also holds the live interval for readHold, so the watcher syncs later
+// changes in the background and the reads that follow do not wait. Readers
+// do not wait for catch-up while a blocking search index repair is pending.
 func (d *daemonIngestion) EnsureFresh(ctx context.Context) bool {
 	finish, ok := d.idleTracker.BeginWork()
 	if !ok {
@@ -260,12 +380,9 @@ func (d *daemonIngestion) EnsureFresh(ctx context.Context) bool {
 		return false
 	}
 	done, started := d.catchup, false
-	if done == nil {
-		if !d.pending && !d.readFlushDueLocked() {
-			d.mu.Unlock()
-			finish()
-			return true
-		}
+	// The flush check comes before the hold, which would otherwise hide the
+	// changes the background interval held back.
+	if done == nil && (d.pending || d.readFlushDueLocked()) {
 		done, started = d.registerCatchupLocked(), true
 		d.applying.Go(func() {
 			defer finish()
@@ -273,10 +390,19 @@ func (d *daemonIngestion) EnsureFresh(ctx context.Context) bool {
 			d.finishCatchup(done)
 		})
 	}
+	d.extendReadHoldLocked()
+	if done == nil {
+		d.mu.Unlock()
+		finish()
+		return true
+	}
 	deadline := d.catchupDeadline
 	d.mu.Unlock()
 	if !started {
 		finish()
+	}
+	if d.database.BlockingSearchRepairPending() {
+		return false
 	}
 	waitCtx, cancel := context.WithDeadline(ctx, deadline)
 	defer cancel()
@@ -304,11 +430,45 @@ func (d *daemonIngestion) readFlushDueLocked() bool {
 	return time.Since(d.lastCatchup) >= max(cfg.SyncInterval, readFlushMinGap)
 }
 
+// extendReadHoldLocked holds the live interval until readHold from now.
+func (d *daemonIngestion) extendReadHoldLocked() {
+	d.readHoldUntil = time.Now().Add(d.readHold)
+	if d.readHoldTimer != nil {
+		return
+	}
+	d.readHoldRelease = d.syncInterval.Hold(agentsync.LiveInterval)
+	d.readHoldTimer = time.AfterFunc(d.readHold, d.expireReadHold)
+}
+
+// expireReadHold releases the read hold once no read has extended it for
+// readHold. A read that extended it re-arms the timer for the remainder.
+func (d *daemonIngestion) expireReadHold() {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.readHoldTimer == nil {
+		return
+	}
+	if left := time.Until(d.readHoldUntil); left > 0 {
+		d.readHoldTimer.Reset(left)
+		return
+	}
+	d.releaseReadHoldLocked()
+}
+
+func (d *daemonIngestion) releaseReadHoldLocked() {
+	if d.readHoldTimer == nil {
+		return
+	}
+	d.readHoldTimer.Stop()
+	d.readHoldRelease()
+	d.readHoldTimer, d.readHoldRelease = nil, nil
+}
+
 // endPauseLocked reopens watcher delivery after an idle pause. Delivery stays
 // closed until startup has opened it.
 func (d *daemonIngestion) endPauseLocked() {
 	d.paused = false
-	if d.dispatchOpen {
+	if d.dispatchOpen && d.watchers != nil {
 		d.watchers.openDispatch()
 	}
 }
@@ -321,7 +481,7 @@ func (d *daemonIngestion) finishCatchup(done chan struct{}) {
 }
 
 func (d *daemonIngestion) registerCatchupLocked() chan struct{} {
-	d.catchup, d.catchupDeadline = make(chan struct{}), time.Now().Add(ingestionWaitBudget)
+	d.catchup, d.catchupDeadline = make(chan struct{}), time.Now().Add(d.catchupBudget)
 	return d.catchup
 }
 
@@ -376,9 +536,9 @@ func (d *daemonIngestion) catchUp(ctx context.Context, fullPassRan, retryNow boo
 
 	var err error
 	switch {
-	case open && retryNow:
+	case open && retryNow && watchers != nil:
 		err = watchers.flushRetry(ctx)
-	case open:
+	case open && watchers != nil:
 		err = watchers.flushPending(ctx)
 	case owed && !d.engine.StartupReconciled():
 		// The startup pass has not run, so no watcher batch may be delivered
@@ -393,7 +553,9 @@ func (d *daemonIngestion) catchUp(ctx context.Context, fullPassRan, retryNow boo
 		live.pollNow(ctx)
 	}
 	if owed && !fullPassRan {
-		watchers.poller.requestPoll()
+		if watchers != nil {
+			watchers.poller.requestPoll()
+		}
 		switch {
 		case missedScheduled && scheduled != nil:
 			scheduled(ctx)
@@ -409,7 +571,7 @@ func (d *daemonIngestion) catchUp(ctx context.Context, fullPassRan, retryNow boo
 	d.pending = false
 	d.lastCatchup = time.Now()
 	// A reload may have installed a new watcher generation meanwhile.
-	if d.dispatchOpen && !d.paused {
+	if d.dispatchOpen && !d.paused && d.watchers != nil {
 		d.watchers.openDispatch()
 	}
 	d.mu.Unlock()
@@ -431,7 +593,7 @@ func (d *daemonIngestion) FlushChanges(ctx context.Context) (bool, error) {
 	}
 	defer finish()
 	d.mu.Lock()
-	ready, changed := !d.stopped && d.dispatchOpen, d.sourcesChangedAt
+	ready, changed := !d.stopped && d.dispatchOpen && d.watchers != nil, d.sourcesChangedAt
 	d.mu.Unlock()
 	if !ready || !d.fullPassCovers(ctx, changed) {
 		return false, nil
@@ -450,11 +612,9 @@ func (d *daemonIngestion) fullPassCovers(ctx context.Context, changedAt time.Tim
 		!d.engine.LastSyncFinishedAt(ctx).Before(started)
 }
 
-// Reload reads the saved configuration and applies it in the background. It
-// returns once the configuration loads; applying it waits for any in-flight
-// sync pass. Reload does not sync: sessions already on disk under newly
-// enabled roots are picked up by the next sync.
-func (d *daemonIngestion) Reload(context.Context) (config.Config, error) {
+// ReloadProviders validates saved settings now and applies the latest settings
+// in the background, so a save does not wait for a sync.
+func (d *daemonIngestion) ReloadProviders(context.Context) (config.Config, error) {
 	cfg, err := d.load()
 	if err != nil {
 		return config.Config{}, err
@@ -473,6 +633,7 @@ func (d *daemonIngestion) Reload(context.Context) (config.Config, error) {
 func (d *daemonIngestion) Stop() {
 	d.mu.Lock()
 	d.stopped = true
+	d.releaseReadHoldLocked()
 	d.mu.Unlock()
 	d.applying.Wait()
 	d.mu.Lock()
@@ -500,9 +661,12 @@ func (d *daemonIngestion) applySaved() {
 		log.Printf("reload session provider settings: %v", err)
 		return
 	}
+	ctx := d.ctx
 	prev := d.Config()
-	d.cfg.Store(&next)
-	if reflect.DeepEqual(engineSourceConfig(prev), engineSourceConfig(next)) {
+	sourcesChanged := !reflect.DeepEqual(engineSourceConfig(prev), engineSourceConfig(next))
+	intervalsChanged := prev.SyncInterval != next.SyncInterval || prev.BackgroundSyncInterval != next.BackgroundSyncInterval
+	if !sourcesChanged && !intervalsChanged {
+		d.cfg.Store(&next)
 		return
 	}
 	// Register the replacement watcher before the engine switches, so once
@@ -520,17 +684,36 @@ func (d *daemonIngestion) applySaved() {
 	if active {
 		watchers = d.startWatchers(next)
 	}
-	d.engine.ReconfigureSources(engineSourceConfig(next))
+	if sourcesChanged {
+		d.mu.Lock()
+		old := d.watchers
+		flushOld := old != nil && d.dispatchOpen && !d.paused
+		d.mu.Unlock()
+		if flushOld {
+			if err := old.flushRetry(ctx); err != nil {
+				log.Printf("syncing changes held before provider settings changed: %v", err)
+			}
+		}
+		d.engine.ReconfigureSources(engineSourceConfig(next))
+	}
+	d.cfg.Store(&next)
 	d.mu.Lock()
-	d.sourcesChangedAt = time.Now()
+	if sourcesChanged {
+		d.sourcesChangedAt = time.Now()
+	}
 	old, oldLive := d.watchers, d.live
 	flushOld := false
 	if watchers != nil && !d.stopped {
 		// Stopping the old watcher discards the changes it still holds. An
-		// open watcher syncs them first. A paused one cannot, so the
-		// replacement owes a full pass when the pause ends.
+		// open watcher syncs them first. Otherwise the replacement owes a
+		// full pass when dispatch opens.
 		flushOld = d.dispatchOpen && !d.paused
-		if d.paused {
+		if len(addedSourceRoots(prev, next)) > 0 {
+			// Full batches probe available roots at dispatch, including missing
+			// provider subtrees and overlapping configured directories.
+			watchers.queueRetry(agentsync.WatchBatch{FullSync: true})
+		}
+		if !flushOld {
 			watchers.queueRetry(agentsync.WatchBatch{FullSync: true})
 		}
 		d.installWatchersLocked(watchers, oldLive != nil)
@@ -544,24 +727,50 @@ func (d *daemonIngestion) applySaved() {
 	}
 	if old != nil {
 		if flushOld {
-			if err := old.flushPending(d.ctx); err != nil && d.ctx.Err() == nil {
+			if err := old.flushRetry(ctx); err != nil && d.ctx.Err() == nil {
+				d.QueueWatchRetry(agentsync.WatchBatch{FullSync: true})
 				log.Printf("syncing changes held before provider settings changed: %v", err)
 			}
 		}
-		old.stop()
-	}
-	if oldLive != nil {
-		oldLive.stop()
+		d.applying.Go(func() {
+			old.stop()
+			if oldLive != nil {
+				oldLive.stop()
+			}
+		})
 	}
 
 	log.Printf("applied session provider settings: disabled=%v",
 		next.DisabledAgents)
 }
 
+// addedSourceRoots lists the roots of enabled providers that next scans and
+// prev did not, including every root of a provider that was disabled.
+func addedSourceRoots(prev, next config.Config) []string {
+	var added []string
+	for agent, dirs := range next.AgentDirs {
+		if slices.Contains(next.DisabledAgents, agent) {
+			continue
+		}
+		for _, dir := range dirs {
+			if !strings.HasPrefix(strings.ToLower(dir), "s3://") && (slices.Contains(prev.DisabledAgents, agent) || !slices.Contains(prev.AgentDirs[agent], dir)) {
+				added = append(added, dir)
+			}
+		}
+	}
+	return added
+}
+
 // installWatchersLocked makes watchers current. Dispatch opens only once
 // startup has opened it, so a replacement never delivers batches early.
 func (d *daemonIngestion) installWatchersLocked(watchers *ingestionWatchers, live bool) {
 	d.watchers = watchers
+	if len(d.pendingRetries) > 0 {
+		for _, batch := range d.pendingRetries {
+			watchers.queueRetry(batch)
+		}
+		d.pendingRetries = nil
+	}
 	if d.dispatchOpen && !d.paused {
 		watchers.openDispatch()
 	}

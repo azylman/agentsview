@@ -36,6 +36,8 @@ type ConversationExportOptions struct {
 	// ToolSummaries adds a tool_summary change for each session whose tool
 	// calls changed.
 	ToolSummaries bool
+	// Repositories adds first-touch references to live tool summaries; requires ToolSummaries.
+	Repositories bool
 }
 
 // ConversationSession describes the session independently of optional usage summaries.
@@ -59,7 +61,8 @@ type ConversationChange struct {
 	TextBytes int64                   `json:"text_bytes"`
 	Project   export.ProjectReference `json:"project"`
 	// ToolSummary is set on a live tool_summary change whose calls are stored.
-	ToolSummary *ConversationToolSummary `json:"tool_summary,omitempty"`
+	ToolSummary  *ConversationToolSummary  `json:"tool_summary,omitempty"`
+	Repositories []export.ProjectReference `json:"repositories,omitzero"`
 }
 
 type ConversationExportResult struct {
@@ -113,8 +116,9 @@ type conversationPosition struct {
 	// which has its own revisions. A position issued without tool summaries
 	// has neither, so the first walk that asks for them starts from the
 	// beginning of the journal.
-	ToolAfter   int64 `json:"tool_summary_after,string,omitzero"`
-	ToolThrough int64 `json:"tool_summary_through,string,omitzero"`
+	ToolAfter    int64 `json:"tool_summary_after,string,omitzero"`
+	ToolThrough  int64 `json:"tool_summary_through,string,omitzero"`
+	Repositories bool  `json:"repositories,omitzero"`
 }
 
 const conversationChangeColumns = `session_id, message_id, CAST(revision AS TEXT), ordinal,
@@ -157,24 +161,12 @@ func (db *DB) ExportConversationChanges(ctx context.Context, opts ConversationEx
 		if err := json.Unmarshal(data, &position, json.RejectUnknownMembers(true)); err != nil {
 			return result, fmt.Errorf("%w: malformed conversation position", ErrInvalidCursor)
 		}
-		if position.TextMode != mode || position.Version != 1 || position.Kind != kind || position.DatabaseID == "" || position.After < 0 || position.Through < position.After || kind == "checkpoint" && position.After != position.Through {
+		if position.TextMode != mode || position.Version != 1 || position.Kind != kind || position.DatabaseID == "" || position.After < 0 || position.Through < position.After || kind == "checkpoint" && position.After != position.Through || kind == "cursor" && position.Repositories != opts.Repositories {
 			return result, fmt.Errorf("%w: invalid conversation position", ErrInvalidCursor)
 		}
 	}
-	// The first export pays for the projection instead of every sync write.
-	// Only writable handles (embedders and tests) build it here; the CLI reads
-	// read-only and builds through the writer owner on
-	// ErrConversationInitializationRequired.
-	if !db.readOnly {
-		active, err := db.ConversationExportActive(ctx)
-		if err != nil {
-			return result, err
-		}
-		if !active {
-			if _, err := db.EnsureConversationExportInitialized(ctx); err != nil {
-				return result, err
-			}
-		}
+	if err := db.prepareConversationExport(ctx, mode); err != nil {
+		return result, err
 	}
 	tx, err := db.getReader().BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
@@ -246,6 +238,10 @@ func (db *DB) ExportConversationChanges(ctx context.Context, opts ConversationEx
 	} else {
 		position.After = position.Through
 	}
+	if opts.Repositories && !position.Repositories {
+		position.ToolAfter, position.ToolThrough = 0, 0
+	}
+	position.Repositories = opts.Repositories
 	if !opts.ToolSummaries {
 		position.ToolAfter, position.ToolThrough = 0, 0
 	} else {
@@ -275,7 +271,7 @@ func (db *DB) ExportConversationChanges(ctx context.Context, opts ConversationEx
 	if err := db.attachConversationMetadata(ctx, tx, result.ArchiveID, result.Changes, mode); err != nil {
 		return result, err
 	}
-	if err := attachConversationToolSummaries(ctx, tx, result.Changes, time.Now().UTC()); err != nil {
+	if err := attachConversationToolSummaries(ctx, tx, result.Changes, time.Now().UTC(), opts.Repositories); err != nil {
 		return result, err
 	}
 	position.Kind = "checkpoint"
@@ -296,6 +292,29 @@ func (db *DB) ExportConversationChanges(ctx context.Context, opts ConversationEx
 		return result, err
 	}
 	return result, nil
+}
+
+// prepareConversationExport builds the index on demand and asks read-only
+// callers to initialize a pending visible projection through the writer owner.
+func (db *DB) prepareConversationExport(ctx context.Context, mode string) error {
+	if db.readOnly {
+		if mode != "visible" {
+			return nil
+		}
+		pending, err := conversationVisiblePending(ctx, db.getReader())
+		if err == nil && pending {
+			err = ErrConversationInitializationRequired
+		}
+		return err
+	}
+	if mode != "visible" {
+		active, err := db.ConversationExportActive(ctx)
+		if err != nil || active {
+			return err
+		}
+	}
+	_, err := db.EnsureConversationExportInitialized(ctx)
+	return err
 }
 
 func conversationArchiveIdentity(ctx context.Context, tx *sql.Tx) (string, string, error) {
@@ -342,6 +361,11 @@ func (db *DB) GetConversationMessage(ctx context.Context, opts ConversationMessa
 	}
 	if opts.Offset < 0 || opts.MaxBytes < utf8.UTFMax {
 		return result, errors.New("offset must be nonnegative and max bytes must be at least 4")
+	}
+	if mode == "visible" {
+		if err := db.prepareConversationExport(ctx, mode); err != nil {
+			return result, err
+		}
 	}
 	tx, err := db.getReader().BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
@@ -477,6 +501,7 @@ type conversationRow struct {
 	ConversationChange
 	sourceID         string
 	body             *string
+	hasStoredBody    bool
 	visibleDigest    string
 	visibleTextBytes int64
 	visibleGap       string
@@ -485,7 +510,7 @@ type conversationRow struct {
 // conversationRowsFromTx returns the live projection rows at or after
 // fromOrdinal.
 func conversationRowsFromTx(tx transactionQueries, sessionID string, fromOrdinal int) ([]conversationRow, error) {
-	rows, err := tx.Query(`SELECT `+conversationChangeColumns+`, source_id,visible_digest,visible_text_bytes,visible_gap FROM conversation_messages WHERE session_id = ? AND removed = 0 AND ordinal >= ? ORDER BY ordinal`, sessionID, fromOrdinal)
+	rows, err := tx.Query(`SELECT `+conversationChangeColumns+`, source_id,visible_digest,visible_text_bytes,visible_gap,body IS NOT NULL FROM conversation_messages WHERE session_id = ? AND removed = 0 AND ordinal >= ? ORDER BY ordinal`, sessionID, fromOrdinal)
 	if err != nil {
 		return nil, err
 	}
@@ -493,7 +518,7 @@ func conversationRowsFromTx(tx transactionQueries, sessionID string, fromOrdinal
 	var result []conversationRow
 	for rows.Next() {
 		var row conversationRow
-		if err := rows.Scan(&row.SessionID, &row.MessageID, &row.Revision, &row.Ordinal, &row.Role, &row.Timestamp, &row.Deleted, &row.Gap, &row.Digest, &row.TextBytes, &row.sourceID, &row.visibleDigest, &row.visibleTextBytes, &row.visibleGap); err != nil {
+		if err := rows.Scan(&row.SessionID, &row.MessageID, &row.Revision, &row.Ordinal, &row.Role, &row.Timestamp, &row.Deleted, &row.Gap, &row.Digest, &row.TextBytes, &row.sourceID, &row.visibleDigest, &row.visibleTextBytes, &row.visibleGap, &row.hasStoredBody); err != nil {
 			return nil, err
 		}
 		result = append(result, row)
@@ -540,6 +565,11 @@ func reconcileConversationMessagesTx(tx transactionQueries, sessionID string, ms
 // of only the rows at or after fromOrdinal; rows below it are kept as
 // stored. The whole-session reconciler is the same call with no lower bound.
 func reconcileConversationRangeTx(tx transactionQueries, sessionID string, msgs []Message, replace, usageOnly bool, fromOrdinal int) error {
+	if replace {
+		if err := fillPendingConversationUsageKeysTx(tx, sessionID, fromOrdinal); err != nil {
+			return err
+		}
+	}
 	if replace && usageOnly {
 		// Usage storage omits messages and text, so its projection cannot prove
 		// deletion or changed identity. Preserve existing IDs as policy gaps;
@@ -571,12 +601,12 @@ func reconcileConversationRangeTx(tx transactionQueries, sessionID string, msgs 
 // projectConversationMessagesTx writes the message rows of an active archive
 // at or after fromOrdinal.
 func projectConversationMessagesTx(tx transactionQueries, sessionID string, msgs []Message, replace, usageOnly bool, fromOrdinal int) error {
-	var incoming []conversationRow
+	incoming := make([]conversationRow, 0)
 	counts := map[string]int{}
 	for _, msg := range msgs {
 		msg.SessionID = sessionID
 		row, ok := conversationRowFromMessage(msg)
-		if !ok {
+		if !ok || usageOnly && isUsageReplyBoundary(msg) {
 			continue
 		}
 		incoming = append(incoming, row)
@@ -592,23 +622,41 @@ func projectConversationMessagesTx(tx transactionQueries, sessionID string, msgs
 			return err
 		}
 	}
-	equal := replace && len(old) == len(incoming)
-	for i := range incoming {
-		if !equal || conversationRowsEqual(old[i], incoming[i]) {
-			continue
+	// A gained source ID proves identity only if no live row or tombstone
+	// already owns it.
+	matches := func(previous, row conversationRow) (bool, error) {
+		if conversationRowsEqual(previous, row) {
+			return true, nil
 		}
-		if !conversationRowGainsSourceID(old[i], incoming[i], counts) {
-			equal = false
-			continue
+		if !conversationRowGainsSourceID(previous, row, counts) {
+			return false, nil
 		}
-		// A gained ID already held by a kept row or a tombstone needs the
-		// native-identity reconciliation below.
 		var held bool
-		if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM conversation_messages WHERE session_id=? AND source_id=?)`,
-			sessionID, incoming[i].sourceID).Scan(&held); err != nil {
+		err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM conversation_messages WHERE session_id=? AND source_id=?)`,
+			sessionID, row.sourceID).Scan(&held)
+		return !held, err
+	}
+	oldByOrdinal := make(map[int]conversationRow, len(old))
+	oldSourceCounts := map[string]int{}
+	for _, row := range old {
+		oldByOrdinal[row.Ordinal] = row
+		if row.sourceID != "" {
+			oldSourceCounts[row.sourceID]++
+		}
+	}
+	// An unchanged prefix proves a pure append and avoids native-ID lookups.
+	equal := replace && len(old) <= len(incoming)
+	for i := range old {
+		if !equal {
+			break
+		}
+		same, err := matches(old[i], incoming[i])
+		if err != nil {
 			return err
 		}
-		equal = !held
+		if !same || len(old) < len(incoming) && old[i].sourceID != "" && counts[old[i].sourceID] != oldSourceCounts[old[i].sourceID] {
+			equal = false
+		}
 	}
 	// Tombstones are absent from old, so only the table can prove a session is new.
 	fresh := len(old) == 0
@@ -620,15 +668,17 @@ func projectConversationMessagesTx(tx transactionQueries, sessionID string, msgs
 	retained := map[string]bool{}
 	for i := range incoming {
 		row := &incoming[i]
-		if equal {
-			row.MessageID = old[i].MessageID
-			// Identity gaps survive an unchanged projection; policy gaps must
-			// reflect this write even when stored text is still absent. A row
-			// that gains its native ID no longer lacks one.
-			gainedSourceID := old[i].Gap == "identity_unavailable" && row.sourceID != ""
-			if old[i].Gap != "archive_content_excluded" && !gainedSourceID {
-				row.Gap = old[i].Gap
+		previous, exists := oldByOrdinal[row.Ordinal]
+		keep := equal && i < len(old)
+		if !equal && exists && (row.sourceID == "" || previous.sourceID == "") {
+			var err error
+			keep, err = matches(previous, *row)
+			if err != nil {
+				return err
 			}
+		}
+		if keep {
+			keepConversationIdentity(row, previous)
 		} else if row.sourceID != "" && fresh {
 			// No stored rows to match, so only in-batch duplicates are ambiguous.
 			if counts[row.sourceID] > 1 {
@@ -656,8 +706,9 @@ func projectConversationMessagesTx(tx transactionQueries, sessionID string, msgs
 				row.MessageID = id
 			} else if count > 0 || counts[row.sourceID]+kept > 1 {
 				// A native ID can restore its sole tombstone, but a reused source
-				// ID cannot identify which occurrence survived a replacement.
-				if !replace {
+				// ID cannot identify which occurrence survived a replacement. A kept
+				// occurrence below the range is just as ambiguous.
+				if !replace || kept > 0 {
 					if _, err := tx.Exec(`UPDATE conversation_messages SET gap='identity_ambiguous' WHERE session_id=? AND source_id=? AND removed=0`, sessionID, row.sourceID); err != nil {
 						return err
 					}
@@ -665,7 +716,7 @@ func projectConversationMessagesTx(tx transactionQueries, sessionID string, msgs
 				row.Gap = "identity_ambiguous"
 			}
 		}
-		if row.MessageID == "" && row.body != nil && replace && len(old) > 0 && row.sourceID == "" {
+		if row.MessageID == "" && row.body != nil && replace && len(old) > 0 && row.sourceID == "" && !equal {
 			row.Gap = "identity_ambiguous"
 		}
 		if row.MessageID == "" {
@@ -687,7 +738,43 @@ func projectConversationMessagesTx(tx transactionQueries, sessionID string, msgs
 			}
 		}
 	}
-	return putConversationRowsTx(tx, incoming, fresh)
+	toWrite := incoming
+	if replace && len(old) > 0 && len(incoming) > 0 {
+		var sessionDeleted bool
+		if err := tx.QueryRow(`SELECT COALESCE((SELECT deleted_at IS NOT NULL FROM sessions WHERE id = ?), 0)`, sessionID).Scan(&sessionDeleted); err != nil {
+			return err
+		}
+		toWrite = make([]conversationRow, 0, len(incoming))
+		for _, row := range incoming {
+			previous, exists := oldByOrdinal[row.Ordinal]
+			if exists && previous.MessageID == row.MessageID &&
+				!previous.hasStoredBody &&
+				previous.Deleted == sessionDeleted &&
+				conversationRowsPersistedEqual(previous, row) {
+				continue
+			}
+			toWrite = append(toWrite, row)
+		}
+	}
+	return putConversationRowsTx(tx, toWrite, fresh)
+}
+
+func conversationRowsPersistedEqual(a, b conversationRow) bool {
+	return conversationRowsEqual(a, b) &&
+		a.TextBytes == b.TextBytes &&
+		a.Gap == b.Gap &&
+		a.visibleDigest == b.visibleDigest &&
+		a.visibleTextBytes == b.visibleTextBytes &&
+		a.visibleGap == b.visibleGap
+}
+
+// keepConversationIdentity retains identity gaps while refreshing policy gaps.
+func keepConversationIdentity(row *conversationRow, old conversationRow) {
+	row.MessageID = old.MessageID
+	gainedSourceID := old.Gap == "identity_unavailable" && row.sourceID != ""
+	if old.Gap != "archive_content_excluded" && !gainedSourceID {
+		row.Gap = old.Gap
+	}
 }
 
 // conversationRowGainsSourceID reports whether incoming is the stored row

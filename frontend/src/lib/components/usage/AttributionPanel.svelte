@@ -3,11 +3,11 @@
   import { usage } from "../../stores/usage.svelte.js";
   import type { AttributionView, GroupBy } from "../../stores/usagePreferences.js";
   import { tick } from "svelte";
-  import { Button } from "@kenn-io/kit-ui";
+  import { Button, overlayScrollbars } from "@kenn-io/kit-ui";
   import { seriesSwatchBackground, type SeriesStyle } from "@kenn-io/kit-ui/utils/palette";
   import { shortenId } from "../../utils/shortId.js";
   import Treemap from "./Treemap.svelte";
-  import { TREEMAP_LABEL_SCALES, type TreemapLabelScale } from "./treemapLabelSize.js";
+  import { TREEMAP_SCALES, type TreemapScale } from "./treemapScale.js";
   import { m } from "../../i18n/index.js";
   import { formatMoney, moneyFromMicrodollars } from "../../money.js";
   import { formatCount } from "../../utils/format.js";
@@ -35,7 +35,7 @@
   const groupBy = $derived(usage.toggles.attribution.groupBy);
   const hasSelection = $derived(usage.hasSelection(groupBy));
   const view = $derived(usage.toggles.attribution.view);
-  const labelScale = $derived(usage.toggles.attribution.labelScale);
+  const tileScale = $derived(usage.toggles.attribution.tileScale);
   const isTokenMode = $derived(usage.mode === "token");
 
   interface Row {
@@ -181,7 +181,10 @@
       label: r.label,
       value: r.value,
       style: r.style,
-      title: rowTitle(r.id, r.label),
+      // Zoomed tiles cannot be selected, so the title names them; selectable
+      // tiles take their name from the label and describe the click instead.
+      title: zoomedProject ? rowTitle(r.id, r.label) : undefined,
+      hint: zoomedProject ? undefined : rowTitle(r.id, r.label),
       selected: usage.isSelected(groupBy, r.id),
       dimmed: !zoomedProject && hasSelection && !usage.isSelected(groupBy, r.id),
       meta: fmtPct(r.value, rows.reduce(
@@ -230,12 +233,52 @@
     usage.setAttributionView(v);
   }
 
-  const labelScaleNames: Record<TreemapLabelScale, () => string> = {
-    linear: m.usage_label_scale_linear,
-    sqrt: m.usage_label_scale_sqrt,
-    log: m.usage_label_scale_log,
+  const tileScaleNames: Record<TreemapScale, () => string> = {
+    linear: m.usage_tile_scale_linear,
+    sqrt: m.usage_tile_scale_sqrt,
+    log: m.usage_tile_scale_log,
   };
 </script>
+
+{#snippet rowValue(row: Row)}
+  {row.planOnly
+    ? m.plan_usage_title()
+    : isTokenMode
+      ? formatCount(row.value)
+      : formatMoney(moneyFromMicrodollars(row.value))}
+{/snippet}
+
+{#snippet railRowBody(row: Row, i: number)}
+  <span class="rail-rank">{i + 1}</span>
+  <span
+    class="rail-dot"
+    class:patterned={row.style.fill !== "solid"}
+    style="background: {row.swatch}"
+  ></span>
+  <span class="rail-label">{row.label}</span>
+  <span class="rail-cost">{@render rowValue(row)}</span>
+{/snippet}
+
+{#snippet listRowBody(row: Row, i: number)}
+  <span class="list-rank">{i + 1}</span>
+  <span
+    class="list-dot"
+    class:patterned={row.style.fill !== "solid"}
+    style="background: {row.swatch}"
+  ></span>
+  <span class="list-label">{row.label}</span>
+  <div class="list-bar-track">
+    <div
+      class="list-bar-fill"
+      style="width: {row.planOnly ? 0 : Math.max(row.pct * 100, 1)}%;
+             background: {row.swatch};"
+    ></div>
+  </div>
+  <span class="list-pct">
+    {row.planOnly ? "" : `${(row.pct * 100).toFixed(1)}%`}
+  </span>
+  <span class="list-cost">{@render rowValue(row)}</span>
+{/snippet}
 
 <svelte:window onkeydown={handleBackKey} />
 
@@ -300,15 +343,15 @@
         </button>
       </div>
       {#if view === "treemap"}
-        <div class="segment-toggle" role="group" aria-label={m.usage_label_scale_title()} title={m.usage_label_scale_title()}>
-          {#each TREEMAP_LABEL_SCALES as scale (scale)}
+        <div class="segment-toggle" role="group" aria-label={m.usage_tile_scale_title()} title={m.usage_tile_scale_title()}>
+          {#each TREEMAP_SCALES as scale (scale)}
             <button
               class="toggle-btn"
-              class:active={labelScale === scale}
-              aria-pressed={labelScale === scale}
-              onclick={() => usage.setAttributionLabelScale(scale)}
+              class:active={tileScale === scale}
+              aria-pressed={tileScale === scale}
+              onclick={() => usage.setAttributionTileScale(scale)}
             >
-              {labelScaleNames[scale]()}
+              {tileScaleNames[scale]()}
             </button>
           {/each}
         </div>
@@ -338,40 +381,37 @@
             onSelect={zoomedProject ? undefined : handleSelect}
             onOpen={!zoomedProject && groupBy === "project" ? handleOpen : undefined}
             formatValue={isTokenMode ? formatCount : undefined}
-            {labelScale}
+            scale={tileScale}
           />
         </div>
-        <div class="side-rail">
+        <div class="side-rail" {@attach overlayScrollbars({ axis: "y" })}>
           {#each rows as row, i (row.id)}
-            <!-- svelte-ignore a11y_no_noninteractive_tabindex (Only selectable rows receive a button role and tab stop.) -->
-            <div
-              class="rail-row"
-              data-row-id={row.id}
-              class:selected={usage.isSelected(groupBy, row.id)}
-              class:dimmed={!zoomedProject && hasSelection && !usage.isSelected(groupBy, row.id)}
-              role={zoomedProject ? undefined : "button"}
-              tabindex={zoomedProject ? undefined : 0}
-              aria-pressed={zoomedProject ? undefined : usage.isSelected(groupBy, row.id)}
-              title={rowTitle(row.id, row.label)}
-              onclick={zoomedProject ? undefined : (event) => handleClick(event, row.id)}
-              ondblclick={!zoomedProject && groupBy === "project" ? () => handleOpen(row.id) : undefined}
-              onkeydown={zoomedProject ? undefined : (event) => handleKey(event, row.id)}
-            >
-              <span class="rail-rank">{i + 1}</span>
-              <span
-                class="rail-dot"
-                class:patterned={row.style.fill !== "solid"}
-                style="background: {row.swatch}"
-              ></span>
-              <span class="rail-label">{row.label}</span>
-              <span class="rail-cost">
-                {row.planOnly
-                  ? m.plan_usage_title()
-                  : isTokenMode
-                    ? formatCount(row.value)
-                    : formatMoney(moneyFromMicrodollars(row.value))}
-              </span>
-            </div>
+            {#if zoomedProject}
+              <div
+                class="rail-row"
+                data-row-id={row.id}
+                class:selected={usage.isSelected(groupBy, row.id)}
+                title={rowTitle(row.id, row.label)}
+              >
+                {@render railRowBody(row, i)}
+              </div>
+            {:else}
+              <div
+                class="rail-row selectable"
+                data-row-id={row.id}
+                class:selected={usage.isSelected(groupBy, row.id)}
+                class:dimmed={hasSelection && !usage.isSelected(groupBy, row.id)}
+                role="button"
+                tabindex="0"
+                aria-pressed={usage.isSelected(groupBy, row.id)}
+                title={rowTitle(row.id, row.label)}
+                onclick={(event) => handleClick(event, row.id)}
+                ondblclick={groupBy === "project" ? () => handleOpen(row.id) : undefined}
+                onkeydown={(event) => handleKey(event, row.id)}
+              >
+                {@render railRowBody(row, i)}
+              </div>
+            {/if}
           {/each}
         </div>
       </div>
@@ -379,45 +419,32 @@
       <div class="list-view-frame">
       <div class="list-view">
         {#each rows as row, i (row.id)}
-          <!-- svelte-ignore a11y_no_noninteractive_tabindex (Only selectable rows receive a button role and tab stop.) -->
-          <div
-            class="list-row"
-            data-row-id={row.id}
-            class:selected={usage.isSelected(groupBy, row.id)}
-            class:dimmed={!zoomedProject && hasSelection && !usage.isSelected(groupBy, row.id)}
-            role={zoomedProject ? undefined : "button"}
-            tabindex={zoomedProject ? undefined : 0}
-            aria-pressed={zoomedProject ? undefined : usage.isSelected(groupBy, row.id)}
-            title={rowTitle(row.id, row.label)}
-            onclick={zoomedProject ? undefined : (event) => handleClick(event, row.id)}
-            ondblclick={!zoomedProject && groupBy === "project" ? () => handleOpen(row.id) : undefined}
-            onkeydown={zoomedProject ? undefined : (event) => handleKey(event, row.id)}
-          >
-            <span class="list-rank">{i + 1}</span>
-            <span
-              class="list-dot"
-              class:patterned={row.style.fill !== "solid"}
-              style="background: {row.swatch}"
-            ></span>
-            <span class="list-label">{row.label}</span>
-            <div class="list-bar-track">
-              <div
-                class="list-bar-fill"
-                style="width: {row.planOnly ? 0 : Math.max(row.pct * 100, 1)}%;
-                       background: {row.swatch};"
-              ></div>
+          {#if zoomedProject}
+            <div
+              class="list-row"
+              data-row-id={row.id}
+              class:selected={usage.isSelected(groupBy, row.id)}
+              title={rowTitle(row.id, row.label)}
+            >
+              {@render listRowBody(row, i)}
             </div>
-            <span class="list-pct">
-              {row.planOnly ? "" : `${(row.pct * 100).toFixed(1)}%`}
-            </span>
-            <span class="list-cost">
-              {row.planOnly
-                ? m.plan_usage_title()
-                : isTokenMode
-                  ? formatCount(row.value)
-                  : formatMoney(moneyFromMicrodollars(row.value))}
-            </span>
-          </div>
+          {:else}
+            <div
+              class="list-row selectable"
+              data-row-id={row.id}
+              class:selected={usage.isSelected(groupBy, row.id)}
+              class:dimmed={hasSelection && !usage.isSelected(groupBy, row.id)}
+              role="button"
+              tabindex="0"
+              aria-pressed={usage.isSelected(groupBy, row.id)}
+              title={rowTitle(row.id, row.label)}
+              onclick={(event) => handleClick(event, row.id)}
+              ondblclick={groupBy === "project" ? () => handleOpen(row.id) : undefined}
+              onkeydown={(event) => handleKey(event, row.id)}
+            >
+              {@render listRowBody(row, i)}
+            </div>
+          {/if}
         {/each}
       </div>
       </div>
@@ -508,10 +535,10 @@
     border-radius: var(--radius-md);
   }
 
+  /* Rows meet edge to edge so each keeps a 24px target at a 24px pitch. */
   .side-rail {
     display: flex;
     flex-direction: column;
-    gap: 2px;
     overflow-y: auto;
     max-height: 280px;
   }
@@ -519,6 +546,7 @@
   .rail-row {
     display: flex;
     align-items: center;
+    min-height: 24px;
     gap: 6px;
     padding: 2px 4px;
     line-height: 1.45;
@@ -526,7 +554,7 @@
     transition: background 0.1s;
   }
 
-  .rail-row[role="button"]:hover {
+  .rail-row.selectable:hover {
     background: var(--bg-surface-hover);
   }
 
@@ -542,7 +570,7 @@
     background: var(--bg-surface-hover);
   }
 
-  .rail-row[role="button"], .list-row[role="button"] {
+  .rail-row.selectable, .list-row.selectable {
     cursor: pointer;
   }
 
@@ -640,7 +668,7 @@
     transition: background 0.1s;
   }
 
-  .list-row[role="button"]:hover {
+  .list-row.selectable:hover {
     background: var(--bg-surface-hover);
   }
 

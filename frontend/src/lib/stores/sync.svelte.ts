@@ -1,4 +1,5 @@
-import type { EventSource } from "eventsource";
+import { supportsLiveSessionUpdates } from "../api/remoteVersion.js";
+import type { LiveSource } from "../api/client.js";
 import { triggerResync, triggerSync, watchSession, type SyncHandle } from "../api/client.js";
 import { MetadataService, SyncService } from "../api/generated/index";
 import { ApiError, isAbortError, isRemoteConnection } from "../api/runtime.js";
@@ -12,6 +13,7 @@ import type {
   SyncSyncStats as SyncStats,
   DbStats as Stats,
   VersionInfo,
+  RemoteHostStatus,
 } from "../api/generated/index.js";
 import type { DbSessionTiming as SessionTiming } from "../api/generated/index.js";
 
@@ -54,7 +56,10 @@ type SyncRead = "status" | "stats" | "version";
 class SyncStore {
   archiveStale: boolean = $state(false);
   syncPending: boolean = $state(false);
+  upgradePending: boolean = $state(false);
+  writesPaused: boolean = $state(false);
 
+  remoteHosts: RemoteHostStatus[] = $state([]);
   syncing: boolean = $state(false);
   // Message from the last sync or resync that failed, cleared when one
   // succeeds. The header Sync button has no other place to report it.
@@ -94,6 +99,13 @@ class SyncStore {
   readonly isDesktop: boolean =
     typeof window !== "undefined" && new URLSearchParams(window.location.search).has("desktop");
 
+  get remoteLiveAllowed(): boolean {
+    return (
+      !isRemoteConnection() ||
+      (this.serverVersion !== null && supportsLiveSessionUpdates(this.serverVersion.api_version))
+    );
+  }
+
   get readOnly(): boolean {
     return this.serverVersion?.read_only === true;
   }
@@ -102,7 +114,13 @@ class SyncStore {
     return this.serverVersion?.archive_only === true;
   }
 
-  private watchEventSource: EventSource | null = null;
+  // False until version metadata arrives, so a copied archive never
+  // offers host actions while it loads.
+  get hostSessionActionsAvailable(): boolean {
+    return this.serverVersion !== null && this.serverVersion.host_paths_detached !== true;
+  }
+
+  private watchEventSource: LiveSource | null = null;
   private watchVisibilityHandler: (() => void) | null = null;
   private pollVisibilityHandler: (() => void) | null = null;
   private pollTimer: ReturnType<typeof setInterval> | null = null;
@@ -183,9 +201,12 @@ class SyncStore {
       this.statusHydrated = true;
       const changed = newLastSync !== null && newLastSync !== this.lastSync;
       this.lastSync = newLastSync;
+      this.remoteHosts = status.remote_hosts ?? [];
       this.lastSyncStats = status.stats ?? null;
       this.archiveStale = status.archive_stale === true;
       this.syncPending = status.sync_pending === true;
+      this.upgradePending = status.upgrade_pending === true;
+      this.writesPaused = status.writes_paused === true;
       const statusProgress = status.progress ?? null;
       let statusProgressCompleted = false;
       if (statusProgress) {
@@ -385,7 +406,11 @@ class SyncStore {
     return true;
   }
 
-  watchSession(sessionId: string, onUpdate: () => void, onTiming?: (t: SessionTiming) => void) {
+  watchSession(
+    sessionId: string,
+    onUpdate: () => Promise<boolean>,
+    onTiming?: (t: SessionTiming) => void,
+  ) {
     this.unwatchSession();
     let settle!: (seen: boolean) => void;
     const ready = new Promise<boolean>((resolve) => {
@@ -396,16 +421,36 @@ class SyncStore {
       };
     });
     const open = () => {
-      this.watchEventSource = watchSession(sessionId, onUpdate, onTiming);
+      this.closeSessionStream();
+      let generation = 0;
+      const refresh = (event?: Event) => {
+        const current = ++generation;
+        const receipt = (event as (Event & { receipt?: string }) | undefined)?.receipt;
+        void onUpdate().then((success) => {
+          if (
+            success &&
+            receipt !== undefined &&
+            current === generation &&
+            this.watchEventSource === es
+          )
+            es.acknowledge(receipt);
+        });
+      };
+      this.watchEventSource = watchSession(sessionId, refresh, onTiming);
       const es = this.watchEventSource;
       es.addEventListener("error", () => {
         if (this.watchEventSource !== es) return;
         settle(false);
       });
-      es.addEventListener("session_ready", () => {
+      es.addEventListener("session_missing", () => {
+        if (this.watchEventSource !== es) return;
+        settle(false);
+        refresh();
+      });
+      es.addEventListener("session_ready", (event) => {
         if (this.watchEventSource !== es) return;
         settle(true);
-        onUpdate();
+        refresh(event);
       });
     };
     if (typeof document === "undefined") {
@@ -418,7 +463,7 @@ class SyncStore {
       } else if (!this.watchEventSource || this.watchEventSource.readyState === 2) {
         open();
         // A rejected reconnect, such as a deleted session's 404, never sends session_ready.
-        onUpdate();
+        void onUpdate();
       }
     };
     document.addEventListener("visibilitychange", this.watchVisibilityHandler);

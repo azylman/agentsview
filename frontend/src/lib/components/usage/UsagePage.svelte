@@ -1,6 +1,6 @@
 <script lang="ts">
   import { modelPickerItems } from "../../utils/model-groups.js";
-  import { Card } from "@kenn-io/kit-ui";
+  import { Card, overlayScrollbars } from "@kenn-io/kit-ui";
   import { onDestroy, onMount, tick, untrack } from "svelte";
   import { usage, type UsageMode } from "../../stores/usage.svelte.js";
   import {
@@ -59,6 +59,7 @@
   let mounted = false;
   let unsubEvents: (() => void) | undefined;
   let pendingRefresh = false;
+  let lastRefreshedSignature: string | null = null;
   let visible = $state(!document.hidden);
   let urlInitRan = $state(false);
   let urlWritebackReady = $state(false);
@@ -481,6 +482,8 @@
       if (!ready || !signature || router.route !== "usage" || !mounted) {
         return;
       }
+      if (signature === lastRefreshedSignature) return;
+      lastRefreshedSignature = signature;
       if (!initialFetchDone) {
         initialFetchDone = true;
       }
@@ -494,7 +497,10 @@
     // The Agent dropdown reads sessions.agents, which is otherwise loaded
     // lazily by the sidebar filter control; a direct /usage visit needs it too.
     sessions.loadAgents();
-    unsubEvents = events.subscribe(() => usage.markNewData());
+    unsubEvents = events.subscribe((event) => {
+      if (event.scope === "sessions" || event.scope === "sync") sessions.refreshFilterOptions();
+      usage.markNewData();
+    });
     tick().then(() => {
       urlWritebackReady = true;
     });
@@ -603,6 +609,7 @@
     class="usage-content"
     class:querying={usage.isQuerying}
     aria-busy={usage.isQuerying}
+    {@attach overlayScrollbars({ axis: "y" })}
   >
     {#if usage.isQuerying}
       <div class="query-progress" aria-hidden="true"></div>
@@ -632,10 +639,28 @@
 
     <div class="bottom-grid">
       <Card level="default" padding="none" class="chart-panel bounded">
-        <TopSessionsTable />
+        <!-- svelte-ignore a11y_no_noninteractive_tabindex (scrollable region needs keyboard access) -->
+        <div
+          class="bounded-scroll"
+          role="region"
+          tabindex="0"
+          aria-label={m.analytics_top_sessions_title()}
+          {@attach overlayScrollbars({ axis: "both" })}
+        >
+          <TopSessionsTable />
+        </div>
       </Card>
       <Card level="default" padding="none" class="chart-panel bounded">
-        <CacheEfficiencyPanel />
+        <!-- svelte-ignore a11y_no_noninteractive_tabindex (scrollable region needs keyboard access) -->
+        <div
+          class="bounded-scroll"
+          role="region"
+          tabindex="0"
+          aria-label={m.usage_cache_efficiency_title()}
+          {@attach overlayScrollbars({ axis: "both" })}
+        >
+          <CacheEfficiencyPanel />
+        </div>
       </Card>
     </div>
 
@@ -754,8 +779,26 @@
   }
 
   .usage-content :global(.chart-panel.bounded) {
+    display: flex;
+    flex-direction: column;
     max-height: min(420px, 48vh);
+    padding: 0;
+    overflow: hidden;
+  }
+
+  .usage-content :global(.chart-panel.bounded > .kit-card__body) {
+    display: flex;
+    flex-direction: column;
+    flex: 1;
+    min-height: 0;
+  }
+
+  .bounded-scroll {
+    flex: 1;
+    min-height: 0;
+    padding: 12px;
     overflow: auto;
+    border-radius: inherit;
   }
 
   @media (max-width: 760px) {

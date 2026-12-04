@@ -12,7 +12,7 @@ describe("Treemap", () => {
     document.body.innerHTML = "";
   });
 
-  it("keeps the localized tile hover title", async () => {
+  it("names a plain tile by its label, value, and share", async () => {
     setLocale("en");
     const component = mount(Treemap, {
       target: document.body,
@@ -30,7 +30,11 @@ describe("Treemap", () => {
     });
     await tick();
 
-    expect(document.querySelector(".tile title")?.textContent).toBe("Click to focus Alpha");
+    const value = document.querySelector(".tile-value")?.textContent?.trim();
+    expect(value).toBeTruthy();
+    // A tile that cannot be selected does not tell people to click it.
+    expect(document.querySelector(".tile title")?.textContent).toBe(`Alpha, ${value}, Meta`);
+    expect(document.querySelector(".tile desc")).toBeNull();
     const tile = document.querySelector<SVGGElement>(".tile");
     expect(tile?.hasAttribute("role")).toBe(false);
     expect(tile?.hasAttribute("tabindex")).toBe(false);
@@ -139,6 +143,47 @@ describe("Treemap", () => {
     root.removeProperty("--test-series-swap");
   });
 
+  it("names a selectable tile from its visible label and describes the click", async () => {
+    const component = mount(Treemap, {
+      target: document.body,
+      props: {
+        onSelect: vi.fn(),
+        items: [
+          {
+            id: "delta",
+            label: "project-delta",
+            value: 42,
+            style: { color: "#1f77b4", fill: "solid" as const },
+            meta: "60.0%",
+            hint: "Click to focus project-delta; double-click to open it",
+          },
+          {
+            id: "echo",
+            label: "project-echo",
+            value: 28,
+            style: { color: "#ff7f0e", fill: "solid" as const },
+          },
+        ],
+      },
+    });
+    await tick();
+
+    const [delta, echo] = [...document.querySelectorAll<SVGGElement>(".tile")];
+    const value = delta!.querySelector(".tile-value")?.textContent?.trim();
+    expect(delta!.getAttribute("role")).toBe("button");
+    // An aria-label would replace the tile text and stop matching it once
+    // the label truncates; the <title> name starts with the full label.
+    expect(delta!.hasAttribute("aria-label")).toBe(false);
+    expect(delta!.querySelector("title")?.textContent).toBe(`project-delta, ${value}, 60.0%`);
+    expect(delta!.querySelector("desc")?.textContent).toBe(
+      "Click to focus project-delta; double-click to open it",
+    );
+    // Without a caller hint the description falls back to the click action.
+    expect(echo!.querySelector("desc")?.textContent).toBe("Click to focus project-echo");
+
+    unmount(component);
+  });
+
   it("selects with Enter and opens on double click", async () => {
     const onSelect = vi.fn();
     const onOpen = vi.fn();
@@ -184,37 +229,59 @@ describe("Treemap", () => {
     expect(onSelect.mock.calls).toEqual([["beta"], ["alpha"], ["alpha"]]);
     await unmount(project);
   });
-  it("sizes labels by tile share on the chosen scale", async () => {
+  it("sizes tile areas on the chosen scale and keeps the real values in the labels", async () => {
     const items = [
       {
         id: "big",
         label: "Big",
-        value: 80,
+        value: 999,
         style: { color: "#1f77b4", fill: "solid" as const },
       },
       {
         id: "small",
         label: "Small",
-        value: 20,
+        value: 1,
         style: { color: "#ff7f0e", fill: "solid" as const },
       },
     ];
-    const labelSizes = () =>
-      [...document.querySelectorAll<SVGTextElement>(".tile-label")].map((label) =>
-        parseFloat(label.style.fontSize),
+    // The clip rect of each tile matches the tile's laid-out box.
+    const smallShare = () => {
+      const areas = [...document.querySelectorAll("clipPath rect")].map(
+        (rect) => Number(rect.getAttribute("width")) * Number(rect.getAttribute("height")),
       );
+      return areas[1]! / (areas[0]! + areas[1]!);
+    };
 
     const linear = mount(Treemap, {
       target: document.body,
-      props: { items, labelScale: "linear" },
+      props: { items, scale: "linear", formatValue: String },
     });
     await tick();
-    expect(labelSizes()).toEqual([17, 12]);
+    // 1 / 1000 of the area.
+    expect(smallShare()).toBeLessThan(0.01);
     unmount(linear);
 
-    const log = mount(Treemap, { target: document.body, props: { items, labelScale: "log" } });
+    const sqrt = mount(Treemap, {
+      target: document.body,
+      props: { items, scale: "sqrt", formatValue: String },
+    });
     await tick();
-    expect(labelSizes()).toEqual([18, 16]);
+    // sqrt(999) = 31.6 against 1, so about 3%.
+    expect(smallShare()).toBeGreaterThan(0.02);
+    expect(smallShare()).toBeLessThan(0.05);
+    unmount(sqrt);
+
+    const log = mount(Treemap, {
+      target: document.body,
+      props: { items, scale: "log", formatValue: String },
+    });
+    await tick();
+    // 1 + ln(999) = 7.9 against 1, so about 11%.
+    expect(smallShare()).toBeGreaterThan(0.09);
+    expect(smallShare()).toBeLessThan(0.14);
+    expect(
+      [...document.querySelectorAll(".tile-value")].map((value) => value.textContent?.trim()),
+    ).toEqual(["999", "1"]);
     unmount(log);
   });
 });

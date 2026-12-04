@@ -466,13 +466,14 @@ func (b *QueryBuilder) ContainsPredicate(col, pattern string) string {
 		b.dialect.caseInsensitiveLikeEsc
 }
 
-// RegexPrefixFilter adds a substring prefilter for a required regex prefix.
-// An empty prefix leaves the query and bind parameters unchanged.
-func (b *QueryBuilder) RegexPrefixFilter(col, prefix string) string {
-	if prefix == "" {
-		return ""
+// RegexLiteralFilter adds substring prefilters for required regex text.
+func (b *QueryBuilder) RegexLiteralFilter(col string, texts []RegexText) string {
+	var filter strings.Builder
+	for _, text := range texts {
+		filter.WriteString(" AND ")
+		filter.WriteString(b.ContainsPredicate(col, text.Text))
 	}
-	return " AND " + b.ContainsPredicate(col, prefix)
+	return filter.String()
 }
 
 // RegexPredicate renders a parameterized regex predicate in the dialect's
@@ -821,6 +822,21 @@ func SessionTreeMemberPredicate(
 	f = f.withSelectionDefaults(f.HasAnnotationFilter())
 	pred := sessionAlias + ".message_count > 0 AND " + sessionAlias + ".deleted_at IS NULL"
 	if scope := dialect.AutomatedScopePredicate(NormalizeAutomatedScope(f.AutomatedScope, f.ExcludeAutomated), sessionAlias+".is_automated"); scope != "" {
+		if f.SidebarTree && f.ExcludeAutomated && !f.AutomatedFilterSet && f.AutomatedScope == "" && dialect.name != "clickhouse" {
+			linked := sessionAlias + ".relationship_type = 'subagent' AND "
+			if dialect.name != "sqlite" {
+				linked += "COALESCE(" + sessionAlias + ".parent_session_id, '') <> '' AND "
+			}
+			comparison := "IS NOT"
+			if dialect.name == "postgres" {
+				comparison = "IS DISTINCT FROM"
+			}
+			linked += "COALESCE(" + sessionAlias + ".parser_parent_session_id, '') = '' AND NOT " + spawnEdgeExistsDialectSQL(sessionAlias, comparison)
+			if dialect.name == "sqlite" {
+				linked += " AND EXISTS (SELECT 1 FROM session_external_parents ep WHERE ep.session_id = " + sessionAlias + ".id AND ep.parent_session_id = " + sessionAlias + ".parent_session_id)"
+			}
+			scope = "(" + scope + " OR (" + linked + "))"
+		}
 		pred += " AND " + scope
 	}
 	if f.OneShotFilterSet && f.ExcludeOneShot && f.HasAnnotationFilter() {
@@ -1307,4 +1323,17 @@ func sessionIDsPredicate(f SessionFilter, b *QueryBuilder, col string) string {
 		}
 	}
 	return "(" + strings.Join(parts, " OR ") + ")"
+}
+
+// IsCanonicalChildRelationship reports whether rel places a session under its
+// parent in a session tree. Every dialect shares this set.
+func IsCanonicalChildRelationship(rel string) bool {
+	return slices.Contains(SQLiteQueryDialect().canonicalChildRelationships, rel)
+}
+
+// IsSidebarChildRelationship reports whether rel hides a session from flat
+// session lists and searches unless children are included. Every dialect
+// shares this set.
+func IsSidebarChildRelationship(rel string) bool {
+	return slices.Contains(SQLiteQueryDialect().sidebarChildRelationships, rel)
 }
