@@ -108,11 +108,11 @@ func seedSemanticFixture(t *testing.T, store *Store) (int64, string) {
 	halfvec := extSchema + ".halfvec"
 	table := vectorChunkTable(genID)
 
-	insertSearchChunk(t, pg, table, halfvec, "dsub", 0, []float32{1, 0, 0, 0})
-	insertSearchChunk(t, pg, table, halfvec, "d1", 0, []float32{1, 0.2, 0, 0})
-	insertSearchChunk(t, pg, table, halfvec, "d2", 0, []float32{1, 0.5, 0, 0})
-	insertSearchChunk(t, pg, table, halfvec, "run1", 0, []float32{0, 0, 1, 0})
-	insertSearchChunk(t, pg, table, halfvec, "run1", 1, []float32{1, 1, 0, 0})
+	insertSearchChunk(t, pg, table, halfvec, "dsub", 0, "[1,0,0,0]")
+	insertSearchChunk(t, pg, table, halfvec, "d1", 0, "[1,0.2,0,0]")
+	insertSearchChunk(t, pg, table, halfvec, "d2", 0, "[1,0.5,0,0]")
+	insertSearchChunk(t, pg, table, halfvec, "run1", 0, "[0,0,1,0]")
+	insertSearchChunk(t, pg, table, halfvec, "run1", 1, "[1,1,0,0]")
 
 	return genID, table
 }
@@ -194,6 +194,29 @@ func TestPGSemanticSearchRankedResults(t *testing.T) {
 	assert.True(t, sub.Subordinate, "subagent unit is subordinate")
 	assert.Equal(t, "subagent", sub.Relationship, "lineage from sessions join")
 	assert.Equal(t, "S1", sub.ParentSessionID, "parent from sessions join")
+}
+
+// TestPGSemanticSearchMarksSystemAnchor pins that a semantic match carries
+// its anchor message's persisted is_system flag, as lexical matches do.
+func TestPGSemanticSearchMarksSystemAnchor(t *testing.T) {
+	t.Parallel()
+	store, genID, _ := setupSemanticSearch(t)
+	wireSemanticSearcher(t, store, genID)
+	_, err := store.DB().ExecContext(t.Context(),
+		`UPDATE messages SET is_system = TRUE WHERE session_id = 'S2' AND ordinal = 0`)
+	require.NoError(t, err)
+
+	page, err := store.SearchContent(t.Context(), db.ContentSearchFilter{
+		Pattern: "content", Mode: "semantic", Limit: 50,
+	})
+	require.NoError(t, err)
+	system := map[semKey]bool{}
+	for k, m := range semMatchesByKey(t, page) {
+		system[k] = m.System
+	}
+	assert.Equal(t, map[semKey]bool{
+		{"S1", 0}: false, {"S2", 0}: true, {"S1", 12}: false, {"Ssub", 0}: false,
+	}, system)
 }
 
 // TestPGSemanticSearchProjectFilter pins that a project filter drops sessions

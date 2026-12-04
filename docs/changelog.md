@@ -1,297 +1,902 @@
 ---
-last_edited: 2026-11-17
+last_edited: 2026-12-04
 title: Changelog
 description: Release history for AgentsView
 ---
 
 The latest release is
-[0.47.0](https://github.com/kenn-io/agentsview/releases/tag/v0.47.0).
+[0.49.1](https://github.com/kenn-io/agentsview/releases/tag/v0.49.1).
 
 ## Unreleased
 
+**Upgrade notes**
+
+- The MCP tool that lists and reads bundled conversation-history guides is
+  renamed from `agentsview.skills` to `agentsview_skills` so clients that reject
+  tool names containing periods (such as Antigravity) can call it. Clients
+  calling the old name must switch to `agentsview_skills`. See
+  [MCP Server](/docs/mcp/).
+- Commit-to-session links (`agentsview why`, `POST /api/v1/commits/sessions`,
+  and `GET /api/v1/sessions/{id}/commits`) now come strictly from full 40- or
+  64-character `Agent-Session` Git commit trailers rather than scraped
+  `git commit` output. On archive open, legacy scraped commit links are cleared;
+  install the commit hook with `agentsview git-hook install` to link new
+  commits. See [CLI Reference](/docs/commands/#agentsview-why) and
+  [Session API](/docs/session-api/).
+- If `agentsview index embeddings list` reports an incompatible daemon after an
+  upgrade, restart the daemon.
+
 **New features**
 
-- Sync ChatGPT chats into AgentsView without waiting for an export email. Run
-  `agentsview source import --type chatgpt --sync` with Chrome open and signed
-  in to ChatGPT. Later runs fetch only chats that changed. New turns are added
-  in place; an edited or shorter chat keeps its previous version in Trash, so
-  pins are not lost. You can also open **Import conversations**, choose
-  ChatGPT, and click **Sync**. See
-  [Sync ChatGPT chats](/docs/chat-import/#sync-chatgpt-chats).
-
-- Sync Gemini Apps chats with every turn, instead of the one-prompt sessions a
-  Takeout export gives. Run `agentsview source import --type gemini-apps --sync`
-  with Chrome open and signed in to Gemini. Later runs fetch only chats that
-  changed, and a reply Gemini is still writing is fetched again on the next
-  run. Only text is imported, not attachments, images, or Canvas content. Chats
-  you also imported from Takeout appear twice. See
-  [Sync Gemini Apps chats](/docs/chat-import/#sync-gemini-apps-chats).
-
-- Bring your grok.com chats into AgentsView. Run
-  `agentsview source import --type grok-web --sync` with Chrome open and signed
-  in to Grok. Each chat becomes one Grok Web session holding the branch Grok
-  shows, separate from local Grok Build sessions. Later runs fetch only chats
-  that changed, and a reply Grok is still writing is fetched again on the next
-  run. When you regenerate a reply or edit a prompt, the previous version stays
-  in Trash. Only text is imported, not reasoning steps, attachments, images, or
-  search results. See [Sync Grok web chats](/docs/chat-import/#sync-grok-web-chats).
-
-- Keep connection secrets in private files instead of environment variables
-  or `config.toml`. Set `token_file` under `[kata]`, `api_key_file` for
-  Docbank, insights, embeddings servers, and recall extraction servers, or
-  `cursor_admin_api_key_file`. A missing or unsafe file is an error that names
-  the setting; AgentsView never falls back to another source. See
-  [Read secrets from files](/docs/configuration/#read-secrets-from-files).
-
-- Track token usage and cost for tools that call model APIs directly, with no
-  coding agent in between. Such a tool writes body-free session files to
-  `~/.agentsview/direct-api/`, and AgentsView lists them as **Direct API**
-  sessions. `DIRECT_API_DIR` or `direct_api_dirs` change the directory. See
-  [Direct API Sessions](/docs/token-usage/#direct-api-sessions).
-
-- A `[custom_model_pricing."<model>"]` entry can set `price_as` to price a model
-  name exactly like a catalog model, such as a private gateway deployment name
-  that serves `gpt-6-sol`. The name inherits that model's long-context tiers
-  and catalog updates, and changing the mapping reprices cached usage. See
-  [Custom Model Pricing](/docs/token-usage/#custom-model-pricing).
-
-- Follow archive changes live from the local daemon with
-  `GET /api/v1/changes/stream`. A sync client or dashboard receives every
-  session and message change as it is published, with token and cost totals
-  and the machine it originated on, and resumes after a disconnect from its
-  last cursor with no gap and no repeat. While a subscriber is connected, the
-  daemon syncs changed session files up to once a second instead of once per
-  `background_sync_interval`. See
-  [Conversation Export](/docs/conversation-export/#follow-changes-live).
-
-- `agentsview export conversations changes --tool-summaries` lists what each
-  session's tools did: calls, errors and measured time by tool category, and
-  the skills the session invoked, without tool names, arguments or results. A
-  saved checkpoint keeps working; the first walk that asks returns every
-  session's summary. See
-  [Session tool summaries](/docs/conversation-export/#session-tool-summaries).
-
-- With automatic filing on, reopen linked Kata issues when a digest finding
-  shows the pattern returned after the issue was closed as done.
-
-- `agentsview diagnostics append` records failures outside agent sessions in
-  the daily Friction Log, grouping repeated messages with their count.
-
-- Muse Personal sessions can now appear beside your other agents, including
-  tool results and compaction summaries. Muse Personal keeps its transcripts
-  on the machine Meta hosts for your Muse, not on your laptop, so ask your Muse
-  to install and run AgentsView there. See
-  [Muse Personal](/docs/configuration/#muse-personal).
+- CodeBuddy CLI and CodeBuddy IDE 5.x conversations now sync alongside 4.x
+  history under the existing `codebuddy` agent, including nested subagents,
+  persisted tool outputs, token usage, and optional `codebuddy.db` titles and
+  fork links. AgentsView discovers `~/.codebuddy/projects` by default and honors
+  `CODEBUDDY_CONFIG_DIR`. See
+  [Configuration](/docs/configuration/#session-discovery).
+- Edit each supported agent's primary scan folders under **Settings > Session
+  providers** and configure **While open** and **When nobody is watching** sync
+  intervals under **Settings > Sync** without editing `config.toml` or
+  restarting. Changes apply after the current sync finishes; environment-set
+  folders and `[[session_sources]]` entries remain read-only. See
+  [Usage Guide](/docs/usage/#settings) and
+  [Configuration](/docs/configuration/#session-discovery).
+- Move inline PNG, JPEG, WebP, and GIF tool-result images out of SQLite into
+  files (**Move to files**) and reclaim free space (**Compact archive**)
+  directly from **Settings > Tool-result images** on a writable local archive,
+  without opening a terminal. See [Data](/docs/data/#storage-maintenance).
+- **Settings > General** now groups **Language**, **Date ranges**, and
+  **Terminal** onto one page, and the **Embeddings** settings page is renamed to
+  **Search by meaning**. Old settings URLs (`/settings?panel=language`,
+  `date-ranges`, `terminal`) and Settings searches for the previous names still
+  open the right page.
+- Turn on the **Friction Log** directly from its empty state with **Turn on**,
+  which saves `[friction] enabled = true`, restarts AgentsView, and returns to
+  the page. See [Friction Log](/docs/quality/#friction-log).
+- One worktree mapping rule can now group every worktree on a machine under its
+  repository. A `pattern` rule such as `{repo}.*` or `{repo}/*` takes the
+  project name from the folder names below the rule's prefix. Rules can also
+  live in `config.toml` under `[[worktree_mappings]]`, for example on a push
+  container that has no web UI. The Data page lists these rules read-only. See
+  [Data](/docs/data/#rules).
+- Sync links `codex exec` and `claude -p` runs under the Claude Code or Codex
+  session that started them directly from the recorded tool call and output,
+  including archived runs, without requiring `agentsview agent setup`. See
+  [Session API](/docs/session-api/).
+- Remote sync over HTTP and SSH transfers each remote session's stored Git
+  repository and worktree identity to the collector, keeping synced sessions in
+  linked worktrees grouped under their project without local filesystem lookups.
+  Collector-side project assignments and worktree rules still take precedence.
+  See [Remote Access](/docs/remote-access/).
+- MCP `search_content` now leaves out archived system messages, such as hook
+  output, by default, so agents searching past work no longer mistake injected
+  context for what the user typed. Pass `exclude_system: false` to include them.
+  Content search results from MCP and the HTTP API mark a match on such a
+  message with `is_system: true`. See [MCP Server](/docs/mcp/).
+- Scope commit-to-session lookups by repository origin with
+  `agentsview why --origin` or the optional `origin` field on
+  `POST /api/v1/commits/sessions`. See
+  [CLI Reference](/docs/commands/#agentsview-why).
+- Session summary exports can include the folder where each local Claude Code or
+  Codex session started. Pass `agentsview export sessions --start-folders` to
+  add it. See [Session Export](/docs/session-export/).
+- Conversation exports can list repositories each session worked in, in
+  first-touch order. See [Conversation Export](/docs/conversation-export/).
+- `agentsview index embeddings list --format json` and
+  `GET /api/v1/embeddings/generations` report `search_endpoint` (without
+  credentials) on the active generation so callers can identify which embedding
+  server search uses. See [Semantic Search](/docs/semantic-search/).
 
 **Improvements**
 
-- The background daemon does far less work while nobody is looking at the
-  archive. It now syncs changed session files at most once every ten minutes
-  instead of every five seconds. An open web UI still updates within seconds, a
-  change stream within about a second, and a CLI or MCP read first syncs
-  whatever changed. After an idle pause, the first request syncs only the
-  files that changed instead of scanning every session directory. Set
-  `background_sync_interval = "0s"` to keep the old pace. See
-  [Config File](/docs/configuration/#config-file).
-
-- Native PostgreSQL serving starts filling the Usage cache at launch.
-
-- The Usage page opens faster on ClickHouse. On a production-size archive, the
-  first one-year summary after a serve start took 0.83 seconds instead of 1.48
-  (1.8x). Push now stores priced usage sums per session and 15 minutes, and
-  Usage reads add them to the few rows they still deduplicate. A repeat request
-  took 0.09 seconds instead of 0.23 (2.4x), because Usage now records the
-  pricing of each usage group in one call. A push that refreshes prepared usage
-  now waits 3.4 to 4.1 seconds for the refresh and spends 3.4 seconds building
-  the sums.
-
-- Usage reuses priced work after restarting native PostgreSQL serving and after
-  pushes. When that cache would first need a large rebuild, such as on first
-  use, after a price change, or after new account usage, Usage shows the direct
-  PostgreSQL result and rebuilds the cache in the background. Its disposable
-  cache lives in `<data-dir>/usage-postgres/`. SQLite keeps cached facts from
-  v0.47.0 and subsequent development builds (cache formats 21 through 23).
-  Formats 21 and 22 rebuild daily rollups once; format 23
-  keeps them. Older formats and corrupt or incompatible caches rebuild. A failed
-  copy keeps the old cache for another attempt on the next launch.
-
-- Session exports now mask API keys, tokens, and other detected secrets by
-  default, using the same masked form as search results. This covers the HTML
-  and Markdown session exports, Gist publishing, the raw
-  `agentsview session export` source stream, and
-  `agentsview export conversations message`. Pass `--reveal` on the CLI, or
-  `reveal=true` on an HTTP export from localhost, to get the stored text
-  unchanged. A conversation body with a masked secret reports `redacted: true`,
-  and its offsets count the masked text. See
-  [Secrets in exports](/docs/usage/#secrets-in-exports) and
-  [Conversation Export](/docs/conversation-export/#secrets-are-masked-by-default).
-
-- `agentsview sync` no longer prints a deprecation warning. It stays a supported
-  shortcut for `agentsview source sync` and is listed in root help again.
-
-- ClickHouse pushes write far less after an archive rebuild, a data-version
-  resync, a scope change, or a format upgrade. Those full pushes now rewrite
-  only the sessions that differ from the mirror and still remove sessions that
-  are gone locally. A session whose messages are unchanged rewrites only its
-  session row, and the commit links upgrade rewrites only commit links.
-  The first push after upgrading republishes each session row once.
-  `clickhouse push --full` still rewrites every session, so use it to repair a
-  damaged mirror. Upgrade `clickhouse serve` together with the pushing clients:
-  an older serve hides image text and Activity usage for sessions a newer
-  client rewrote this way.
-
-- ClickHouse pushes upload only the new messages of a session that grew,
-  instead of every message, tool call, and tool result the session has. For a
-  2,000-message session that gained one message, the push uploaded 183 KB
-  instead of 5.0 MB (27x less) and wrote 15 rows instead of 4,015. Pushes
-  therefore take less time, leave the server fewer old row copies to merge, and
-  rarely trigger the compaction that follows a large rewrite. When only the
-  last uploaded message changed, typically because its tool call got its
-  result, the push uploads that message again with the new ones. On a copy of
-  a real archive pushed about once a minute, the pushes uploaded 1.7 MB instead
-  of 4.2 MB (2.5x less) and 78 messages instead of 1,148 (14.7x fewer). A
-  session whose earlier messages changed, such as an edit or a full re-parse,
-  is still rewritten in full. Upgrade `clickhouse serve`
-  and every pushing client together: an older serve fails tool-sequence and
-  file-reference requests for sessions a newer client appended to.
-
-- ClickHouse pushes no longer upload the usage of every earlier message when a
-  session grows or only its title or other session fields change. The mirror
-  copies that usage from the session's previous usage snapshot, and the push
-  sends only the usage of the new messages. On a copy of a real archive, a push
-  of 4 grown sessions uploaded 140 KB instead of 904 KB (6.5x less), and a push
-  of 15 changed sessions 172 KB instead of 1.61 MB (9.3x less), which matters
-  most on a slow link. When the stored snapshot does not match what the push
-  kept, as after an interrupted push, the push uploads the whole snapshot as
-  before.
+- `agentsview db compact` shows live step progress and cuts the write pause on
+  large archives nearly in thirds by verifying the compacted copy before swap
+  and hard-linking backups on Unix. `POST /api/v1/data/compact` streams progress
+  over SSE when requested with `Accept: text/event-stream`. See
+  [CLI Reference](/docs/commands/#agentsview-db-compact).
+- Startup opens the web UI sooner by moving heavy resyncs and archive
+  maintenance off the startup path, reparsing recently changed sessions first,
+  restricting data-version upgrades to matching sessions, and batching in-place
+  diffs during scoped upgrades.
+- Substring search is faster: PostgreSQL indexes tool inputs and results for
+  substring search, and local substring search ranks matches before loading
+  message bodies.
+- Incremental sync attaches late Codex token counts without a full reread more
+  often, and Claude S3 sidecar matching avoids rescanning the bucket listing.
+- Hosted PostgreSQL servers refresh model prices at startup and daily when the
+  runtime role has the pricing grants in
+  [Hosted Raw Sync](/docs/hosted-raw-sync/).
+- Dark-mode transcript cards sit on `--bg-surface` with recessed code blocks for
+  clearer separation, and the update notice directs users back to the source
+  they used to install AgentsView.
 
 **Bug fixes**
 
-- `agentsview source cursor sync-usage` no longer aborts when Cursor rate-limits
-  it. Cursor allows 60 requests per minute per team, so a sync that needed more
-  than about 60 pages, or one that ran while other tools used the same team's
-  admin keys, could fail with `429 Too Many Requests` and store nothing. The
-  command now spaces requests a second apart and retries a page that gets a 429
-  or a server error, waiting as long as Cursor's `Retry-After` asks or backing
-  off when it does not say, and reports each wait on stderr. See
-  [`source cursor sync-usage`](/docs/commands/#agentsview-source-cursor-sync-usage).
-- A growing Codex session no longer leaves a removed copy of every earlier
-  message in the conversation export index each time it is fully re-read. A
-  long session could add millions of such rows and many gigabytes to the
-  archive. Messages before the first changed one now keep their export IDs
-  and stay out of the change stream. The daemon now removes deleted-message
-  records once they are a week or two old, so the rows already there stop
-  taking space without any action. Run `agentsview db compact` to remove them
-  all at once and shrink the database file. Change-stream and
-  conversation-export readers whose position predates a removed record
-  restart with a full replay.
-- AgentsView starts again on x86-64 CPUs without AVX2, BMI2, and FMA (older
-  than x86-64-v3), such as Ivy Bridge, Atom, Pentium Silver, and virtual
-  machines that hide those features. 0.47.0 crashed at startup on these CPUs
-  with an illegal instruction, because a database library it linked required
-  x86-64-v3.
-- Sessions from worktrees named `<repo>.<branch>` next to the main checkout,
-  the default worktrunk layout, now group under the repository's project when
-  the checkout is not on disk, such as on a central collector. Before, each
-  worktree folder became its own project. Existing sessions pick up the new name
-  when they are next re-parsed.
-- OpenCode, Kilo, and MiMo Code costs now include reasoning tokens. Current
-  versions of these tools record reasoning separately from output, and
-  AgentsView priced only the output, so sessions on reasoning models were
-  under-billed by the whole reasoning share. Output now counts reasoning once
-  for both new and older recordings, and existing sessions are reparsed in
-  place on upgrade.
-- A busy daemon no longer logs `a long-running reader is holding the WAL`, or
-  a goroutine dump, when its reads only overlap. The warning now appears only
-  when three checkpoints in a row stop at the same point, which means one read
-  stayed open across all of them.
-- AgentsView Desktop on Windows can install in-app updates again. Since 0.43.0
-  the update download is Deflate-compressed, which the app could not unpack, so
-  it restarted on the old version and left an empty
-  `%TEMP%\AgentsView-<version>-updater-*` folder. Copies on an earlier version
-  can still fail this way. If an update does not install, quit AgentsView and
-  run the release's `AgentsView_<version>_x64-setup.exe`.
-- In managed Caddy mode, the proxy no longer writes the auth token into the
-  daemon log when a client passes it as `?token=` on a live-update stream and
-  the request fails. The server also compares bearer tokens in constant time,
-  as the MCP endpoint already did. See
-  [SSE Endpoints](/docs/remote-access/#sse-endpoints).
-- On macOS, live sessions keep updating after FSEvents drops events. A drop now
-  rescans only the session folder that lost events and keeps its native watch,
-  instead of moving every folder onto the 2-minute poll. When folders do need
-  polling, the poll waits at least as long as its last pass took, and watcher
-  syncs run between providers instead of queueing behind the whole pass.
-- Semantic search builds on Kit's built-in local embeddings server no longer
-  fail on every attempt with `embed request failed`. The built-in server runs
-  the model on the CPU, so it now defaults to 8 inputs per request, one request
-  at a time, and a 5-minute request timeout. A request that still times out is
-  retried as two smaller requests, and the error now says the request timed
-  out. Set `batch_size`, `concurrency`, or `timeout` on a `local = true` server
-  to tune it.
-- Codex sessions now show the model's readable reasoning summaries as
-  thinking blocks and mark each context compaction with a divider holding its
-  summary. Encrypted reasoning still shows nothing. When a model response
-  produced only reasoning, its tokens and cost now count. Two model calls with
-  identical token counts can no longer collapse into one. Codex and Codex Cloud
-  compaction dividers no longer say "Context compacted" twice when there is no
-  summary. The next sync reparses Codex, TraeX, Augure Code, Open Interpreter,
-  and Codex Cloud sessions in place.
-- Prune removes matching parent and child session chains in one pass, even
-  without `--agent`.
-- Commit lookups keep live prompts and other archives' deleted-session links.
-- Junie session titles, projects, and working directories refresh during scoped
-  reconciliation even when an index-change notification was missed. Metadata
-  changes for other sessions remain pending for their next index event.
-- An inaccessible subtree no longer makes shared JSONL discovery repeatedly
-  process healthy sibling sessions when the provider supports scoped traversal.
-  Retries remain limited to unfinished paths, and archived sessions under a
-  broken symlink remain available until discovery can establish their source
-  state.
-- Antigravity app and IDE sessions now show their project and working directory
-  instead of all landing in one unlabeled project. AgentsView reads each
-  conversation's workspace folder from Antigravity's
-  `conversation_summaries.db`. Antigravity CLI sessions use it too, so an older
-  conversation in a folder keeps its project after a newer one starts there.
-- Antigravity sub-agent conversations, such as a research agent the main
-  conversation starts, now nest under that conversation. Existing Antigravity
-  sessions pick up both changes on the next sync, without a resync.
-- A full resync no longer drops the project identity of a session that gained a
-  working directory since the previous archive was written.
-- Usage → Projects labels sessions without a project as "Unassigned project"
-  instead of drawing an unnamed slice.
-- Claude sessions recorded through the Claude Agent SDK and other embedding
-  hosts no longer double-count tokens and cost when a tool result splits one
-  model response across several transcript records. These transcripts omit
-  `requestId`, so AgentsView now treats the response's message ID alone as its
-  identity. Web searches spread across such a response are now all billed.
-  After the upgrade, the SQLite usage cache rebuilds once and the next sync
-  reparses Claude, Cowork, Qoder, and iCodeMate sessions in place.
-- Sessions that lost part of their source now say so instead of looking
-  complete. A transcript record larger than 64 MiB, or an OpenCode, Shelley, or
-  Forge database row that does not decode, now counts toward the session's
-  malformed-lines badge and the sync summary's parser anomalies. Any tokens on
-  the lost records are still missing, but the count shows that the totals may
-  be low. Existing sessions pick up the count the next time their source
-  changes; the upgrade does not trigger a resync.
+- The status bar now highlights failed `[[remote_hosts]]` syncs in red (with
+  **Sync failed** on narrow screens). Click, tap, or press Enter to view the
+  failure cause and last successful sync time, which is also reported by
+  `GET /api/v1/sync/status`. See [Remote Access](/docs/remote-access/).
+- CLI commands, MCP tools, and HTTP responses warn when a running daemon is not
+  collecting new sessions (for example when started with `--no-sync`).
+- An archive restored on another computer with `reporting_machine_id` set now
+  stores that computer's new sessions under its own machine for every agent,
+  including folders AgentsView finds by default. Before, only folders listed in
+  `[[session_sources]]` with a `machine` were credited to the new computer, so
+  per-machine reports counted other agents' work as the original computer's.
+  Sessions stored before the upgrade keep their recorded machine.
+- Foreground `serve` replaces a same-version temporary background daemon, so a
+  service can start after a command launched that daemon, and sessions continue
+  to be collected after a `--no-sync` lookup starts or foreground `serve`
+  replaces a no-sync daemon.
+- Archive capture works on Windows ReFS volumes whose directory entries lack
+  file identity information.
+- Claude Code and Codex can start the AgentsView MCP server when agentsview is
+  installed in a folder that isn't on `PATH`, as app managers often do on
+  Windows. `agentsview agent setup` now registers the server with agentsview's
+  full path unless `PATH` already finds the same binary, in which case the entry
+  keeps the bare `agentsview`. Rerun setup to update an entry that an earlier
+  release wrote with the bare name; it doesn't need `--force`.
+- Re-reading a growing or edited Codex session keeps export IDs for unchanged
+  messages before and after an edit, and keeps checkpoint hashes aligned with
+  parsed bytes. Readers receive the edited message and any new reply without
+  replacement records for unchanged messages.
+- `replica pg push --watch` and `replica clickhouse push --watch` no longer
+  retry a failing push about once a minute while the database is down. Each
+  retry waits twice as long as the last, starting at the debounce window and
+  capped at `--interval` (30 seconds up to 15 minutes by default). The first
+  successful push restores the normal pace. A push to an unreachable PostgreSQL
+  or ClickHouse server now fails at the connection check, before AgentsView
+  scans your local session files, so an outage no longer means a full scan on
+  every retry.
+- Local sync continues when an HTTP remote stalls, and temporary remote delta
+  errors no longer trigger full archive downloads.
+- Removed the redundant **Restart now** button from the remote-access auth
+  notice in Settings (auth changes already apply on save).
+- `agentsview report usage statusline` returns immediately while startup sync is
+  running instead of blocking.
+- Search by meaning continues building while a session keeps syncing, new
+  sessions remain searchable while the tool search index rebuilds, and Recall
+  search recovers after interrupted index builds.
+- Chrome browser sync continues past individual chats that fail instead of
+  aborting the whole run; cancelled imports keep search working, and import
+  write failures keep conversations intact.
+- Paged session exports keep advancing when sessions gain activity, the first
+  conversation export index build finishes even if the caller disconnects,
+  exports wait cleanly during archive upgrades, and visible exports return
+  archived dialogue before maintenance finishes.
+- Antigravity sessions show tool outputs under their tool calls instead of as
+  standalone replies, populate visible dialogue text for conversation exports,
+  read titles from annotations when summaries are blank, and preserve recorded
+  working directories for remote sources.
+- Copilot reporting totals allocate across session days, unmirrored Codex usage
+  records are counted, OpenCode v2 assistant parts load from `session_part`,
+  DeepSeek Harness team/mode events are recognized, and junk skill names from
+  shell reads and Nix store paths are ignored.
+- Phone-width session headers no longer overlap metadata, and settings files and
+  migrations are written atomically.
+
+## 0.49.1
+
+<small>2026-12-01</small>
+
+**New features**
+
+- Reporting schema 8 (`--schema-version 8` with `--by-machine`) credits each
+  Claude Code and Codex reply's tokens, cost, and agent time to the last
+  repository its tools touched, and includes touched repositories in the project
+  catalog. Only tool working directories and explicit file paths count as
+  repository evidence; replies without that evidence count under the session's
+  starting project. See [Reporting Export](/docs/reporting-export/).
+- Apps that embed AgentsView can select a bundled `kit-ui` theme such as `quiet`
+  by setting `data-kit-theme` on `<html>`.
+
+**Improvements**
+
+- Startup sync after a parser upgrade finishes sooner on archives with large
+  tool results. On an archive of 120 Claude sessions with three 8 MiB tool log
+  results each, startup sync took 7.1 s instead of 84.1 s.
+- Reparsing Claude Code sessions after a parser upgrade uses less memory when
+  they have large saved tool outputs. In a replay of 120 sessions with three
+  8 MiB saved outputs each, peak memory fell from 379 MiB to 323 MiB.
+
+**Bug fixes**
+
+- `agentsview agent setup` registers its SessionStart hook with `agentsview`'s
+  own path when `PATH` does not resolve the same binary, fixing hook execution
+  on Windows installs outside `PATH` where setup previously failed with
+  `Can't find a usable hook command "agentsview"`. Installs where `PATH` finds
+  `agentsview` keep the bare name.
+- Conversation exports no longer resend a whole growing Codex session after each
+  sync. When sync re-reads the whole session, messages before the first changed
+  message keep their export IDs instead of generating replacement records and
+  tombstones.
+- Remote sync stages SQLite snapshots in the user cache by default and tries
+  the platform temp directory first if explicitly set. If the first directory
+  cannot hold the snapshot, remote sync falls back to the other.
+- Controls on the main pages work from the keyboard and expose accessible names
+  for screen readers and speech input. Move between cells in the hour-of-week
+  heatmap with arrow keys, or pick a cell with the Day and Hour selectors.
+
+**Acknowledgements**
+
+- [@cpcloud](https://github.com/cpcloud) for faster startup upgrades and lower
+  peak memory on archives with large saved Claude tool results, disabling SQLite
+  memory statistics, and test parallelization.
+- [@mariusvniekerk](https://github.com/mariusvniekerk) for keyboard and
+  screen-reader accessibility across the main pages, bundling the `kit-ui` theme
+  pack for embedded hosts, and registering the SessionStart hook with
+  `agentsview`'s own path.
+- [@rodboev](https://github.com/rodboev) for reporting schema 8 per-reply
+  repository credit and preserving Codex conversation export IDs across
+  full-session rereads.
+- [@kvnloo](https://github.com/kvnloo) for staging remote-sync SQLite snapshots
+  in the user cache with temp-directory fallback.
+
+## 0.49.0
+
+<small>2026-11-30</small>
 
 **Upgrade notes**
 
+- Activity report schema moves to version 9 so interactive sessions stay in
+  concurrency peaks while runs they launched are working. On ClickHouse, upgrade
+  the serving client and all pushing clients together; each archive's first push
+  republishes session rows once.
+- Reporting schema 7 keeps Codex Cloud account keys across
+  [artifact folder sync](/docs/artifact-sync/). Upgrade every computer that
+  imports from a shared artifact folder; older versions skip those chats until
+  upgraded.
+- Local Muse Personal archives reclassify scheduled jobs and upkeep runs on
+  restart or `agentsview sync`. A machine running an older build against a
+  shared PostgreSQL database can clear the automated flag until every machine
+  upgrades. Hosted operators run a parser rollout with a fresh run ID until the
+  output contains `complete=true`; see
+  [Reparse and rollback](/docs/hosted-raw-sync/#reparse-and-rollback).
+
+**New features**
+
+- Write one session's whole conversation as JSON lines with
+  `agentsview export conversations session SESSION_ID`. The stream includes a
+  header with the archive revision, session and message changes, an optional
+  tool summary, and a trailer repeating the message count. Secrets are masked
+  unless you pass `--reveal`, and the command exits with code 6 when the session
+  is not found. See [Conversation Export](/docs/conversation-export/).
+- Find sessions that pushed commits to a pull request's branch in PR search,
+  even when they never named the PR. Enable lookup with
+  `resolve_push_links = true`, which sends repository and branch names to GitHub
+  through `gh`. A push links only when its `git push --porcelain` output shows a
+  successful branch update while the PR is open. See
+  [Configuration](/docs/configuration/#config-file) and
+  [Session API](/docs/session-api/#pull-request-links).
+- Embed only prompts or only replies for local search by meaning with
+  `roles = ["user"]` or `roles = ["assistant"]` under `[vector]`, and limit
+  local message embeddings to chosen agents with `agents = ["claude"]`. Skipped
+  messages remain in keyword search. Changing `roles` re-embeds only newly
+  scoped messages; removing an agent deletes its vectors and adding one back
+  backfills older sessions. See [Semantic Search](/docs/semantic-search/).
+- Name a restored archive's new host in per-machine reports with
+  `reporting_machine_id` (a 32-character hexadecimal identity) in `config.toml`.
+  `hour`, `day`, and `digest` with `--by-machine` report it as
+  `local_machine_id`, while the restored history stays under the original
+  installation's key. See [Reporting Export](/docs/reporting-export/).
+- Reporting schema 7 `--by-machine` exports add Cursor event keys, conversation
+  IDs where available, and poll times so integrations can count shared Cursor
+  events once across overlapping archives. Codex Cloud chats report under a
+  `codex-cloud-account:<key>` origin shared across computers syncing the same
+  ChatGPT login so each chat counts once per account. See
+  [Reporting Export](/docs/reporting-export/).
+- MCP clients in the full and memory profiles can call `agentsview.skills`
+  (renamed to `agentsview_skills` after 0.49.1) to list bundled guides and read
+  the `agentsview-finding-history` guide for reading messages around a search
+  hit and paging through partial reads. See [MCP Server](/docs/mcp/).
+- Switch semantic search to a new embedding server with
+  `agentsview index embeddings switch <url>`, with no config edits or restarts.
+  Select a Kit embedding server with `--api kit`, and clear saved query prefix,
+  document prefix, and input suffix with `--reset-recipe`. Switching to Nomic
+  v1.5 or Gemini 2 models saves their prefix defaults. See
+  [Semantic Search](/docs/semantic-search/).
+- Copy a direct link to any message with the link button beside the pin in its
+  header. Opening the link scrolls to that message and temporarily reveals it if
+  filters hide it. See [Usage Guide](/docs/usage/#direct-session-links).
+- Choose **Default**, **Wider**, or **Full** reading width from the session
+  **View** menu, sharing the saved setting with **Settings > Appearance**. See
+  [Usage Guide](/docs/usage/#message-layouts).
+- Close session diagnostics with the **Hide diagnostics** button beside Session
+  health. Focus returns to the grade badge, or to session actions for an
+  ungraded session.
+- Hover a day on the Usage page's **Cost over time** chart to see the day's
+  total cost or tokens above the per-series breakdown (counting only the series
+  drawn on the chart). See [Token Usage & Costs](/docs/token-usage/).
+- Copy a stopped archive for previews with `agentsview archive copy <new-dir>`.
+  The copy keeps session history, assets, custom model pricing, and the newest
+  supported usage cache, generates a fresh auth token, clears source paths,
+  credentials, and replica connections, and starts in archive-only mode. See
+  [CLI Reference](/docs/commands/#agentsview-archive).
+- On Linux and Windows, `claude -p` and `codex exec` runs started from Claude
+  Code or Codex nest under their launcher in the sidebar and
+  `get_child_sessions`. Run `agentsview agent setup` to install the SessionStart
+  hook, then trust it in Codex's `/hooks`.
+- List Roborev's labeled Codex review runs under their caller labels as projects
+  by pointing a Codex sessions folder at the log folder. Labels stay intact when
+  nested log folders come first or configured folders move.
+
+**Improvements**
+
+- New users can read their recent sessions while the first import runs:
+  AgentsView imports the 100 most recently modified sources first (in a
+  500-session synthetic test, the server was ready in 0.45 s instead of 30 s).
+- Warm restarts with a current archive listen before startup sync so saved
+  sessions open sooner, and upgrading a large SQLite archive opens Sessions
+  sooner by filling pull request links and message usage counters in the
+  background after the daemon starts listening.
+- During a scoped upgrade that reparses one agent, the web app and MCP server
+  serve saved sessions immediately; the status bar and archive-data API
+  responses note that results may be stale, and writes return HTTP 503 with
+  `Retry-After` while paused.
+- `agentsview serve` serves pages while rebuilding a missing or stale standard
+  search index or repairing CJK or substring indexes.
+- Substring searches of saved tool activity on local SQLite archives use a new
+  index, including multiword searches. Regex searches narrow candidates by
+  required fixed text across SQLite, PostgreSQL, and ClickHouse. Broad SQLite
+  relevance searches return the first page sooner, and local substring, regex,
+  and terms searches time out after two minutes (returning HTTP 504 on the API,
+  or the first page without a total in MCP).
+- `replica pg push` sends new sessions in pipelined batches of up to 50,
+  cutting round trips over high-latency links (in a 100 ms latency test, 100 new
+  sessions pushed in 5.5 s instead of 225 s). Changed sessions and `--full`
+  re-pushes keep the previous path.
+- The Usage page opens sooner after restarts when its cache covers every
+  timezone, PostgreSQL Dashboard and Signals load faster on cold start, SQLite
+  Dashboard Activity and Velocity stay readable during sync writes, and 30-day
+  `agentsview export digest` uses less peak memory.
+- With `archive_content = "transcripts"`, once a session has a checkpoint,
+  appends to long Claude Code sessions and Codex rollouts avoid re-reading the
+  whole file (for `"usage"`, this applies to Claude only).
+- Search by meaning reuses embeddings for unchanged chunks when a message grows
+  and for identical chunks across messages and sessions.
+- Antigravity CLI and ACP sessions display their saved titles in the session
+  list, search, and usage views, and Antigravity sessions run through T3 Code's
+  ACP harness are discovered automatically.
+- MCP server instructions route common session questions to the right tools, and
+  PR owner lookups include references found in tool results as well as `gh pr`
+  commands with a full URL or `-R`/`--repo` and PR URLs passed to child agents.
+- Activity keeps an interactive session in concurrency peaks while runs it
+  launched are working, even when filters hide those runs.
+- Scrollable panes use zero-gutter overlay scrollbars from `kit-ui`, unchanged
+  session tabs skip redundant refetches on BroadcastChannel handoff, failed
+  renames preserve drafts with an error message, and the Dashboard no longer
+  shows the **Get started** checklist.
+
+**Bug fixes**
+
+- The startup sync worker stays within its memory budget after a parser upgrade
+  on archives with large Claude tool results or long Codex sessions and logs
+  progress every 30 seconds.
+- `agentsview source sync --full` exits non-zero and reports why when another
+  connection (such as an open `sqlite3` shell) blocks swapping the rebuilt
+  archive, and direct `source sync` failures exit non-zero instead of only
+  logging to `debug.log`.
+- `agentsview memory session-start --hook` skips the refresh and exits 0 when no
+  server is running, so it no longer starts a server that can block a managed
+  service restart.
+- `agentsview daemon restart` and `agentsview daemon stop` right after a
+  background start wait for the start lock instead of failing with
+  `startup is still in progress`, and `no_daemon_autostart` is honored reliably.
+- Reads during a SQLite archive swap (rebuild or compaction) wait for the
+  replacement database instead of failing with HTTP 500.
+- The daemon no longer burns a CPU core or polls every watched root when a Codex
+  fork's parent rollout is missing; the fork updates when the parent arrives.
+- Antigravity sessions using different reasoning levels of one model group under
+  one model name in usage reports and the Usage page, with the reasoning level
+  shown on the model badge.
+- Per-machine reporting exports name a `[[remote_hosts]]` host's sessions by its
+  installation identity so one machine no longer appears under two names,
+  collector-only archives with `[[remote_hosts]]` finish upgrade rebuilds
+  instead of looping on full remote downloads, and remote sync skips unreadable
+  child files and subdirectories instead of failing the sync.
+- Open tabs using BroadcastChannel live updates no longer open duplicate streams
+  or reload transcripts twice, hosted session watches send one update per
+  change, and a revision change in one watched hosted session no longer closes
+  the shared stream for other tabs.
+- The Usage treemap's **Linear**, **Sqrt**, and **Log** scale buttons resize
+  tiles rather than only labels (resetting saved old scale values to Linear
+  once).
+- Claude Code subagent sessions without transcript titles pick up readable
+  titles from `.meta.json` (and fall back to the nearest named parent in
+  Activity), and forked Claude Code sessions link to their source session and
+  store copied messages once.
+- Automated headless Claude Code and Codex runs (such as Roborev review panels)
+  count as **Automated** in Activity instead of Subagents, and Muse Personal
+  scheduled jobs and upkeep runs classify as **Automated** while subagent and
+  delegated runs classify as **Subagents**.
+- `agentsview source import --type gemini-apps` imports real Google Takeout
+  exports and resolves local time zone abbreviations (such as `IST`), with a
+  hint to set `TZ` for unknown zones.
+- Pi `/skill:` invocations render as a collapsed skill row followed by the typed
+  prompt, compacted Hermes sessions skip archived rows and detect em-dash
+  compaction boundaries, Anthropic base64 tool-result images are stored and
+  indexed for OCR, OpenCode v2 lone UTF-16 surrogates import cleanly, and Devin
+  Desktop sessions without messages yet no longer log `missing devin transcript`
+  errors.
+- Sync stays responsive during online pricing catalog downloads, the
+  SessionStart launcher hook waits while Codex initializes its state index,
+  ClickHouse Activity reports refresh after session trash/restore or
+  relationship changes, Retry stays clickable during background retries on
+  failed transcript or Quality loads, and hosted parse workers report startup
+  cancellations and timeouts as context errors.
+
+**Acknowledgements**
+
+- [@rodboev](https://github.com/rodboev) for PR search and push-branch links,
+  `agentsview index embeddings switch` (with `--api kit` and `--reset-recipe`),
+  role and agent embedding filters, chunk embedding reuse, `agentsview archive
+  copy`, message link copy, View-menu reading width, launcher nesting for
+  `claude -p` and `codex exec`, labeled Roborev Codex runs, Cursor ledger
+  exports, MCP routing instructions, startup and search indexing performance,
+  removing the Get started checklist, and Claude fork and Activity fixes.
+- [@cpcloud](https://github.com/cpcloud) for single-session conversation JSONL
+  exports, Codex Cloud account deduplication in schema 7, zero-gutter overlay
+  scrollbars, Antigravity CLI/ACP titles, Claude subagent `.meta.json` titles,
+  bounded startup worker memory, SQLite archive swap locking, headless review
+  classification, BroadcastChannel and Quality retry fixes, and digest memory
+  reductions.
+- [@mariusvniekerk](https://github.com/mariusvniekerk) for Gemini Apps Takeout
+  import fixes, `source sync --full` error handling, deferred PR link backfill,
+  Codex missing-parent fork handling, Antigravity ACP discovery in meta-harness
+  containers, Usage treemap scaling, and ClickHouse grant documentation.
+- [@wesm](https://github.com/wesm) for `reporting_machine_id` host naming on
+  restored archives, remote-sync installation identity in exports, Antigravity
+  reasoning-level normalization, transcript retry stability, and `0.48.0`
+  release documentation.
+- [@aloneangel45](https://github.com/aloneangel45) for Hermes compaction and
+  archived-row fixes, Anthropic base64 tool-result image normalization,
+  collector-only remote-sync rebuilds, skipping unreadable remote entries, and
+  OpenCode v2 lone-surrogate tolerance.
+- [@freivokh](https://github.com/freivokh) for pipelined PostgreSQL `pg push`
+  batches and Muse Personal automated/subagent run classification.
+- [@salmonumbrella](https://github.com/salmonumbrella) for serving the bundled
+  conversation-history guide over MCP.
+- [@Shallow-dusty](https://github.com/Shallow-dusty) for skipping empty Devin
+  Desktop sessions until transcript messages appear.
+- [@Zaehyeon2](https://github.com/Zaehyeon2) for preserving incremental append
+  checkpoints when `archive_content` is restricted.
+- [@AurenQY](https://github.com/AurenQY) for showing daily totals in the Usage
+  Cost over time tooltip.
+- [@gadenbuie](https://github.com/gadenbuie) for rendering Pi `/skill:`
+  invocations as a skill row followed by the typed prompt.
+- [@timoguin](https://github.com/timoguin) for the labeled **Hide diagnostics**
+  close button in session diagnostics.
+
+## 0.48.0
+
+<small>2026-11-22</small>
+
+**Upgrade notes**
+
+- Usage telemetry is off unless you opt in or set `TELEMETRY_ENABLED=1`.
+- PostgreSQL semantic search requires pgvector 0.8 or later. On pgvector 0.7,
+  `pg serve` reports semantic search unavailable, and CLI and MCP hybrid
+  searches return keyword matches. Upgrade pgvector to restore semantic results
+  without rebuilding vectors.
+- If you turned on built-in search by meaning in another app that uses Kit,
+  AgentsView turns it on too. Set `[vector] enabled = false` to keep it off.
+  See [Turned on in another app](/docs/semantic-search/#turned-on-in-another-app).
+- The **Trends** page is removed from the web UI, and old `/trends` links open
+  Sessions. Agent harnesses that read term counts can call the
+  `get_term_trends` MCP tool, and `GET /api/v1/trends/terms` still works.
 - Chrome Sync users must rerun `agentsview source chrome setup` and reload the
   extension at `chrome://extensions` once. The extension and AgentsView now
-  speak a new version of their protocol, and the extension asks for access to
-  `chatgpt.com`, `gemini.google.com`, and `grok.com`. Until you reload it, Sync
-  asks you to update the extension.
-- API clients that read Chrome Sync error codes need the new names:
+  speak a new protocol version, and the extension requests access to
+  `chatgpt.com`, `gemini.google.com`, and `grok.com`.
+- API clients that read Chrome Sync error codes need the renamed codes:
   `chrome_host_required`, `chrome_sync_running`, `chrome_host_update_required`,
-  and `browser_sync_auth_required` replace the `claude_ai_` versions.
-  `claude_ai_config_invalid` is unchanged. Sync now uses
+  and `browser_sync_auth_required` replace the `claude_ai_` names
+  (`claude_ai_config_invalid` is unchanged). Sync uses
   `POST /api/v1/import/{platform}/sync`; the Claude.ai path stays the same.
-- The DuckDB mirror is removed, along with the `agentsview replica duckdb` and
-  legacy `agentsview duckdb` commands. AgentsView no longer reads or writes
-  `.duckdb` files, so you can delete them. A leftover `[duckdb]` section in
-  `config.toml` is ignored, and `AGENTSVIEW_DUCKDB_*` variables have no effect.
-  For a read-only copy of your archive, use the
-  [PostgreSQL](/docs/pg-sync/) or [ClickHouse](/docs/clickhouse-sync/) replica.
+- The DuckDB mirror is removed, along with `agentsview replica duckdb` and
+  `agentsview duckdb`. You can delete `.duckdb` files; `[duckdb]` in
+  `config.toml` and `AGENTSVIEW_DUCKDB_*` variables have no effect. For a
+  read-only copy of your archive, use the [PostgreSQL](/docs/pg-sync/) or
+  [ClickHouse](/docs/clickhouse-sync/) replica.
+- Hosted raw sync operators: the runtime role needs `SELECT, INSERT` on
+  `session_usage_totals` and `INSERT, UPDATE` on `excluded_sessions`. Grant them
+  as the owner before upgrading, or startup fails with
+  `hosted runtime projection privileges for ... are incomplete`. See
+  [Provision a hosted instance](/docs/hosted-raw-sync/#provision-a-hosted-instance).
+- ClickHouse: upgrade `clickhouse serve` together with pushing clients, because
+  pushes now upload only new messages and reuse unchanged session content. Large
+  pushes that rewrite at least a quarter of the mirror compact rewritten tables
+  when the push user has `GRANT OPTIMIZE ON <database>.*` and
+  `GRANT SELECT ON system.parts`. See
+  [Compaction after a large push](/docs/clickhouse-sync/#compaction-after-a-large-push).
+- ClickHouse: before upgrading, grant the push user
+  `SELECT ON system.data_skipping_indices`, along with `system.parts` and
+  `system.projections` if it lacks them. Without it, every push fails with
+  `reading clickhouse skipping indexes`, the schema upgrade never runs, and
+  `clickhouse serve` can refuse to start with an error saying a table "comes
+  from an older agentsview version". A serve role that can create tables needs
+  the same grant. For XML-managed users, add the `<query>` line to `<grants>`
+  and run `SYSTEM RELOAD USERS`. See
+  [Required grants](/docs/clickhouse-sync/#required-grants).
+
+**New features**
+
+- Sync ChatGPT history through Chrome from the Import dialog or with
+  `agentsview source import --type chatgpt --sync`. Later runs fetch only chats
+  whose update time changed, and edited or shortened chats keep their previous
+  version in Trash. See
+  [Sync ChatGPT chats](/docs/chat-import/#sync-chatgpt-chats).
+- Sync text from signed-in Gemini Apps chats through Chrome with
+  `agentsview source import --type gemini-apps --sync`. Each chat imports as one
+  session. See
+  [Sync Gemini Apps chats](/docs/chat-import/#sync-gemini-apps-chats).
+- Sync Grok web chats through Chrome while signed in with
+  `agentsview source import --type grok-web --sync`. Each import contains the
+  text of the branch shown on grok.com. See
+  [Sync Grok web chats](/docs/chat-import/#sync-grok-web-chats).
+- Press `t` in a session to search typed prompts and jump to one, even in
+  transcript history that has not loaded yet. The picker follows the
+  transcript's block filters. See
+  [Jump to a prompt](/docs/usage/#jump-to-a-prompt).
+- Find messages by words in any order on SQLite with FTS5 and on PostgreSQL and
+  ClickHouse mirrors. Natural multi-word queries rank exact text first, then
+  matches with every word, then partial matches. On SQLite, word matching
+  applies to non-CJK queries. See
+  [`session search`](/docs/session-api/#agentsview-session-search).
+- Find sessions by text inside tool-result images from the search palette or
+  `agentsview session search`. Enable `[image_text]` with a loopback GLM-OCR
+  endpoint and restart the daemon to index new and retained images. See
+  [Image text](/docs/configuration/#image-text).
+- Use the PR filter to find sessions whose prompts name a pull request. Local
+  archives pick up retained prompt mentions when opened after upgrade. For
+  hosted sessions, run
+  `agentsview replica pg raw-reparse hosted --run-id <id> --batch-size 64`. See
+  [Pull request links](/docs/session-api/#pull-request-links).
+- Browse Factory Droid sessions from `~/.factory/sessions/` with subagent links
+  when the transcript identifies the parent. Token usage comes from the settings
+  sidecar, and subagent usage appears on the parent session. See
+  [Session discovery](/docs/configuration/#session-discovery).
+- Browse Muse Personal sessions with thinking, tool calls and results, and
+  compaction summaries. Have Muse install the AgentsView CLI on its hosted
+  machine, sync there, and push to a shared PostgreSQL database. See
+  [Muse Personal](/docs/configuration/#muse-personal).
+- Report token usage for tools that call model APIs directly with the
+  `direct-api` provider (`~/.agentsview/direct-api/`). AgentsView reads
+  body-free usage records and counts them on the Usage page. See
+  [Direct API sessions](/docs/token-usage/#direct-api-sessions).
+- Install conversation search skills and register the MCP server for Claude Code
+  and Codex with `agentsview agent setup`. Pass `--check` to inspect setup or
+  `--mcp=false` to manage skills while keeping a custom MCP entry. See
+  [`agentsview agent setup`](/docs/commands/#agentsview-agent-setup).
+- Install AgentsView Memory from the AgentsView repository marketplace for
+  Claude Code and choose the server each project uses. The plugin's search agent
+  can search past conversations and read source sessions in its own context. See
+  [Choose an installation route](/docs/mcp/#choose-an-installation-route).
+- First-time users with session history see a **Get started** checklist on the
+  Dashboard for opening sessions, searching history, viewing token use, and
+  exploring insights. It goes away when completed or dismissed.
+- Choose **Match device** in **Settings > Appearance > Theme** to follow the
+  light or dark setting reported by your browser or desktop app, switching live
+  when that setting changes. See [Theme](/docs/usage/#theme).
+- Turn on **Always show year** in **Settings > Appearance** to include the year
+  in sidebar dates, message timestamps, the session header, and command palette
+  results.
+- Apply a saved tool-result image policy with **Restart now** in Settings.
+  Servers that cannot restart themselves show manual steps, and remote access
+  auth changes apply when saved. See
+  [`agentsview daemon`](/docs/commands/#agentsview-daemon).
+- Read saved tool results through MCP with `include_results` on
+  `get_tool_calls`. Results mask detected secrets, and `result_cursor` reads the
+  next chunk of an unchanged result. See [MCP Server](/docs/mcp/).
+- Page through large MCP pattern searches, message reads, and tool-call results
+  within the response budget. Responses report omitted content and return a
+  cursor where paging is supported; for truncated semantic or hybrid searches,
+  retry with a smaller `limit`.
+- Check MCP call counts, error rates, truncation rates, and empty first-page
+  search rates by tool with `agentsview mcp calls`. See
+  [Review call outcomes](/docs/mcp/#review-call-outcomes).
+- Read compaction summaries with `agentsview session compactions` or MCP
+  `get_compaction_summaries`, looking up one session or listing sessions active
+  since a timestamp. Daemon-backed reads require API 19 or later, and RooCode
+  and legacy Kilo sessions are excluded. See
+  [`session compactions`](/docs/session-api/#agentsview-session-compactions).
+- List Recall entries by timestamp without a text query using
+  `recall list --updated-since` or `--created-since`, or MCP `list_recall`.
+  Time-bounded lists include archived entries unless filtered by status. See
+  [Recall](/docs/recall/#current-surface).
+- Read term counts through MCP `get_term_trends` on daemon, PostgreSQL, and
+  hosted backends.
+- Wait for startup ingestion or an archive rebuild with
+  `agentsview session usage <id> --wait` through the daemon. Archive-only waits
+  work with API 15, and waits that refresh require API 17. See
+  [`session usage`](/docs/session-api/#agentsview-session-usage).
+- Wait for project identification before exporting with
+  `agentsview export sessions --wait`. The command starts the local daemon when
+  needed and shows progress.
+- Include per-session tool summaries (counts, errors, time by tool category, and
+  invoked skills) in `agentsview export conversations changes --tool-summaries`.
+  Archives last written by an older version need a writable open before listing
+  summaries. See
+  [Session tool summaries](/docs/conversation-export/#session-tool-summaries).
+- Follow session and message changes live over
+  `GET /api/v1/changes/stream?after=<cursor>`. The stream resumes from a saved
+  cursor and carries token and cost totals and origin machine IDs when
+  available. See
+  [Follow changes live](/docs/conversation-export/#follow-changes-live).
+- Export Cursor account usage with
+  `agentsview export hour --schema-version 6 --by-machine <hour>`. Only
+  closed-hour events in the unfiltered poll that appear in exactly one numeric
+  member query receive account IDs. See
+  [Reporting Export](/docs/reporting-export/).
+- Search hosted raw-sync uploads by meaning with
+  `agentsview session search --pg --semantic` after server-side embedding. Set
+  `[vector]` and `[vector.embeddings]` on the server, run
+  `agentsview replica pg hosted-provision provision`, and grant the runtime role
+  access to the embedding tables. See
+  [Provision a hosted instance](/docs/hosted-raw-sync/#provision-a-hosted-instance).
+- Read connection secrets from private files with `[kata] token_file`,
+  `api_key_file` for Docbank, insights, embeddings, or Recall extraction, and
+  `cursor_admin_api_key_file` for Cursor. Configure one source per secret and
+  restart the server after replacing a file. See
+  [Read secrets from files](/docs/configuration/#read-secrets-from-files).
+- Map a gateway model name to a catalog model with `price_as` under
+  `[custom_model_pricing."<model>"]`, inheriting that model's rates and pricing
+  tiers unless an exact custom rate applies. See
+  [Custom model pricing](/docs/token-usage/#custom-model-pricing).
+- Connect to Docbank over plaintext HTTP on a trusted private network with
+  `integrations.docbank.allow_http = true`.
+- Record script and background job failures outside an agent session in the
+  daily Friction Log with `agentsview diagnostics append` on SQLite or
+  PostgreSQL. Repeated failures with the same source and message group into one
+  entry with a count for the day. See
+  [`agentsview diagnostics append`](/docs/commands/#agentsview-diagnostics-append).
+- With automatic Friction Log filing on, linked Kata issues closed as `done`
+  reopen when a saved digest within `backfill_days` records a recurrence after
+  the close. The hourly job comments with the recurrence date.
+- Add an `Agent-Session` trailer to commits made from a detected agent session
+  with `agentsview git-hook install`. If a `commit-msg` hook already exists, the
+  installer prints the line to add. See
+  [`agentsview git-hook`](/docs/commands/#agentsview-git-hook).
+- Compare recorded request costs from supported agents with AgentsView's
+  calculations in `agentsview session usage`. Positive recorded costs fill in
+  when the catalog has no rate, and Claude Code's recorded session total appears
+  separately as **Agent total** when available. See
+  [Costs the agent records itself](/docs/token-usage/#costs-the-agent-records-itself).
+- Turn on search by meaning and build its index on a fresh install with
+  `agentsview index embeddings build`. The command asks for approval before
+  setup and requires a writable daemon.
+- Capture a CPU profile with `--pprof` when serving the web UI from a PostgreSQL
+  or ClickHouse replica.
+
+**Improvements**
+
+- Transcripts show tighter tool-call rows and share a consistent reading column
+  across layouts. Choose **Default**, **Wider**, or **Full** in **Settings >
+  Appearance > Reading width**.
+- Browser tab titles name the open screen, such as Activity or Usage, and open
+  sessions include a short identifier in the title.
+- Reopening `Cmd+K` after picking a command palette result restores the query
+  and filters until you reload the page, highlights your pick if results had
+  finished loading, and lets the clear button start a fresh search.
+- HTML and Markdown session exports, published gists, and CLI exports with
+  message text mask detected secrets by default. Pass `--reveal` for CLI message
+  exports or `reveal=true` for local, unproxied API requests. See
+  [Secrets in exports](/docs/usage/#secrets-in-exports) and
+  [Conversation Export](/docs/conversation-export/#secrets-are-masked-by-default).
+- AgentsView sends usage events only after opt-in or an explicit
+  `TELEMETRY_ENABLED=1`. Changes to the shared preference take effect on the
+  next start.
+- The search index check at restart runs much faster on large archives: on a
+  148 GB archive, it dropped from over 200 seconds to 0.07 seconds.
+- The Dashboard and its agent filter finish sooner after first load on long
+  histories. On a synthetic archive of 91,711 sessions and 2,897,301 messages,
+  the Dashboard finished in 7.5 seconds instead of 13 seconds after a message
+  write (median of five paired runs).
+- Saved Tools, Velocity, and Signals panels appear sooner on repeat Dashboard
+  visits on SQLite and PostgreSQL, and SQLite and native PostgreSQL reuse them
+  after restart when inputs match and no active-since filter is set. SQLite
+  Dashboard Tools refreshes only changed sessions after a small sync, and
+  PostgreSQL fills frustration counts at startup.
+- Unchanged Usage ranges reopen faster on SQLite, and Usage and Activity load
+  sooner from an empty cache. Upgrading from 0.47.0 or later to cache format 24
+  reuses compatible facts from formats 21 through 23.
+- All-time Usage loads faster on native PostgreSQL after a restart or sync once
+  the priced cache is ready (on journals newer than version 1). On ClickHouse,
+  unchanged prepared Usage selections within cache limits reopen faster after a
+  same-day restart, and the all-history range keeps this benefit after a
+  next-day restart.
+- Activity queries run faster on SQLite and ClickHouse. PostgreSQL month and
+  year views reopen sooner when saved report data is available after a graceful
+  restart, including after pushes while the server was stopped.
+- Repeat global search pages reopen sooner across restarts on SQLite, native
+  PostgreSQL, and ClickHouse when query, filters, sort, paging, and searchable
+  data are unchanged. PostgreSQL also refreshes saved matches after a sync when
+  the saved checkpoint remains usable.
+- On SQLite, `session search` stops scanning older sessions once recent exact
+  matches fill the page, and filtered multi-word searches rank only matches in
+  scope.
+- While nobody is watching the archive, the daemon syncs changed session files
+  at most once per `background_sync_interval` (default 10 minutes). A CLI or MCP
+  read through the daemon keeps the live sync pace for two minutes, so repeated
+  reads skip a new catch-up. See [Config File](/docs/configuration/#config-file).
+- `agentsview sync` is back in root help with no deprecation warning. With a
+  running daemon and up-to-date watcher coverage, manual sync applies watched
+  local changes; pass `--rescan` for a full pass.
+- When native file watching fails, fallback polling syncs only changed source
+  files for Claude, Codex, and supported single-file JSONL providers. See
+  [Large Watch Trees](/docs/configuration/#large-watch-trees).
+- Remote sync downloads only appended bytes of growing JSONL transcripts when
+  both ends support it and the saved tail matches. Offline HTTP remotes now time
+  out after 10 seconds instead of 30. See
+  [How a sync works](/docs/remote-access/#how-a-sync-works).
+- ClickHouse pushes upload only new messages and usage when a session grows, and
+  reuse unchanged session content after rebuilds and resyncs.
+- File-triggered ClickHouse watch pushes skip writes when the archive has no
+  changes for the replica, and daemon-backed PostgreSQL pushes skip repeated
+  schema checks while the target schema still matches.
+- Help output for `agentsview serve stop` and `agentsview serve restart` now
+  names read-only ClickHouse servers.
+
+**Bug fixes**
+
+- AgentsView starts on x86-64-v2 CPUs older than x86-64-v3, such as Ivy Bridge,
+  Atom, Pentium Silver, and virtual machines that hide AVX2, BMI2, or FMA.
+- Open session tabs share live updates over HTTP/1.1 without blocking new pages.
+  Selected-session live updates require API 28, and reloading shows new messages
+  on API 27.
+- MCP session tools accept an unambiguous plain UUID, and opening a session by
+  that URL keeps it in the address bar. Older remote servers before API 29 still
+  require full stored IDs for required MCP lookups.
+- MCP content search accepts `concepts` with `mode: "hybrid"` and lists a
+  session's messages in order when given `session_id` without `pattern` or
+  `concepts`.
+- MCP errors for unknown arguments list the accepted names. Empty session search
+  pages caused by matches active in the last 10 minutes report their count and
+  suggest `include_active: true`.
+- Failed page and transcript loads show an error message and **Retry** instead
+  of an empty page. The command palette retries a transient full-text search
+  error once and offers **Retry** if it still fails.
+- Live transcript refreshes no longer jump back to the current find match when
+  new messages arrive.
+- Pages served from PostgreSQL, including hosted PostgreSQL, wait for a
+  connection when the pool is busy and stay within the login role's connection
+  limit. Broad PostgreSQL session searches from MCP server mode and the command
+  palette can complete past `--write-timeout`.
+- ClickHouse global search uses less per-query memory so large searches return
+  results instead of failing with an HTTP 500.
+- CockroachDB 25.4.6 finishes schema setup and accepts session pushes.
+- Hosted raw sync accepts uploads when the published container runs as a
+  non-root UID with no passwd entry (`DOCBANK_LOCK_DIR=/data/docbank-locks`).
+  Non-container installs with such a UID still need `DOCBANK_LOCK_DIR` set.
+- Daemon-backed PostgreSQL and ClickHouse push watches follow committed archive
+  changes on API 27 or later, even when daemon and client source roots differ.
+- Remote syncs requested through the daemon finish even if the requesting client
+  disconnects. On Windows, refused or unreachable remotes are skipped and
+  reported as offline.
+- On macOS, live sessions keep updating after FSEvents drops events, and watches
+  on folders one level deep avoid a failure that could hang the daemon.
+- Daemon restarts on Windows wait for the old process's archive write lock and
+  reopen the archive while an old shared-memory mapping lingers.
+- AgentsView Desktop on Windows can unpack Deflate-compressed in-app updates
+  again. On affected Windows releases starting with 0.43.0, quit AgentsView and
+  run the release's `AgentsView_<version>_x64-setup.exe` once by hand.
+- The desktop loading screen shows database preparation and initial sync
+  progress during background startup.
+- `agentsview serve` keeps its chosen port bound through startup when using
+  `--port 0` or when the default port is occupied.
+- Claude.ai Chrome Sync skips chats whose list entry is missing the current leaf
+  field instead of reporting an error for each one.
+- `agentsview source cursor sync-usage` paces requests and retries rate-limited
+  (`429`) or server-error pages, printing each wait to stderr. See
+  [`source cursor sync-usage`](/docs/commands/#agentsview-source-cursor-sync-usage).
+- Cursor IDE chats in the `_v: 18` format import again, and Mistral Vibe 3.1
+  sessions sync from their unified stores.
+- Compacted Grok Build sessions keep earlier turns, show a divider with each
+  compaction summary when source history is available, and display tool calls.
+- Codex transcripts show readable reasoning summaries as thinking blocks and
+  compaction dividers, and separate model calls with identical token counts no
+  longer collapse into one.
+- Antigravity sessions read workspace folders for project and working directory
+  from `conversation_summaries.db` and nest sub-agent conversations under their
+  parent. Antigravity CLI summary imports keep the typed prompt when a skill
+  expands in the same step.
+- DeepSeek Harness messages keep their native IDs, so pins and exported message
+  IDs survive live rescans.
+- Sessions from `<repo>.<branch>` sibling worktrees group under their repository
+  when the checkout is missing from disk and the suffix matches the recorded
+  non-default branch.
+- OpenCode, Kilo, and MiMo Code usage counts reasoning tokens at the output rate
+  when output excludes them, reparsing existing sources in place.
+- Usage totals include recorded tokens from replies with no visible text or tool
+  call for Codex, OpenCode, Kilo, MiMo Code, iCodeMate, OpenClaw, QClaw, Forge,
+  Cline, and Gemini CLI. Claude responses with a message ID count once when
+  split by tool results, even without `requestId`.
+- Gemini 4 display names in Antigravity, bare `gemini-4-*` model IDs, and older
+  Antigravity display names such as `Gemini 3.5 Flash (High)` match Google's
+  catalog rates. Exact custom rates still win.
+- Activity reports pick up changes when pricing refreshes.
+- Built-in local embedding server builds retry timed-out batches in smaller
+  pieces, and concurrent SQLite Message and Recall embedding builds can publish
+  without locking errors.
+- PostgreSQL pushes stop if the local embedding index contains an all-zero
+  vector; run `agentsview index embeddings build --repair-invalid` and retry.
+- In managed Caddy mode with `require_auth`, failed stream requests no longer
+  leave bearer tokens from request URLs in the daemon log, and bearer tokens are
+  compared in constant time. See [SSE Endpoints](/docs/remote-access/#sse-endpoints).
+- Growing Codex sessions no longer add deletion records for unchanged messages
+  on in-place updates. The daemon prunes expired records without native message
+  IDs, and `agentsview db compact` reclaims space on disk.
+- Commit links recover from older Codex shell calls that recorded Git commands
+  as argument lists. In PostgreSQL and ClickHouse replicas, a retained link
+  pushed by another archive no longer replaces a live session's prompts for the
+  same commit.
+- Prune removes matching parent and child session chains in one pass.
+- Full transcript parses count dropped oversized JSONL records (over 64 MiB) and
+  undecodable OpenCode, Shelley, and Forge rows in the session's malformed-lines
+  badge and sync summary.
+- `capture report` returns `finalization_timeout` when the wait expires before
+  the first session lookup completes.
+- Shared JSONL discovery isolates inaccessible subtrees during scoped traversal,
+  and Pi, OMO, and StepCode discovery skips `subagent-artifacts`.
+- The AgentsView Memory plugin's search agent starts cleanly in Claude Code.
+- A busy daemon logs a held-WAL warning only when three consecutive checkpoints
+  stop at the same point.
+- Usage → Projects labels sessions without a project as "Unassigned project",
+  and full resyncs preserve project identity for sessions that gained a working
+  directory.
+
+**Acknowledgements**
+
+- [@rodboev](https://github.com/rodboev) for word-order search across SQLite and
+  mirrors, PR prompt links, MCP paging, `get_tool_calls` results,
+  `agentsview mcp calls`, plain UUID resolution, compaction summaries, Recall
+  timestamp listing, `session usage --wait`, Cursor account reporting, hosted
+  server-side embeddings, Get started checklist, Settings restart, Always show
+  year, browser tab titles, the Claude Code marketplace plugin, and Dashboard,
+  Usage, Activity, and search performance.
+- [@cpcloud](https://github.com/cpcloud) for x86-64-v2 CPU compatibility and
+  removing DuckDB, ClickHouse incremental message and usage pushes, Activity and
+  search speedups, `--pprof` on replica serve commands, and `serve` port binding
+  and help updates.
+- [@mariusvniekerk](https://github.com/mariusvniekerk) for ChatGPT, Gemini
+  Apps, and Grok web Chrome Sync, the `t` prompt picker, Match device theme, the
+  calmer transcript layout and Reading width, secret masking in exports, reading
+  secrets from files, removing the Trends page and adding `get_term_trends`,
+  parser and usage accounting fixes across Codex, Grok, Vibe, Cursor, and
+  Antigravity, Windows updater and macOS sync fixes, and documentation editing.
+- [@wesm](https://github.com/wesm) for per-session tool summaries in
+  conversation exports, background sync cadence and daemon-backed manual sync,
+  incremental remote transcript downloads, Gemini 4 pricing, and release
+  documentation and screenshots.
+- [@salmonumbrella](https://github.com/salmonumbrella) for Muse Personal
+  sessions, `agentsview git-hook` session trailers, Docbank `allow_http`,
+  skipping unchanged Hermes sessions, and the Go toolchain update.
+- [@iainlane](https://github.com/iainlane) for daemon-backed push watch
+  notifications, isolating inaccessible discovery scopes, and excluding Pi
+  subagent artifacts from discovery.
+- [@biggestbinary](https://github.com/biggestbinary) for Direct API sessions and
+  `price_as` custom model pricing.
+- [@andrew05060414](https://github.com/andrew05060414) for Chrome Sync across
+  ChatGPT, Gemini Apps, and Grok web, the Claude.ai leaf-field fix, and
+  Antigravity workspace and sub-agent parent support.
+- [@harryy2510](https://github.com/harryy2510) for finishing and updating the
+  Factory Droid session provider.
+- [@sra](https://github.com/sra) for the original Factory Droid session provider
+  implementation.
+- [@nachocab](https://github.com/nachocab) for restoring the last search in the
+  command palette after picking a result.
+- [@durandom](https://github.com/durandom) for grouping dot-separated sibling
+  worktrees under their repository.
+- [@coagmano](https://github.com/coagmano) for retrying rate-limited Cursor
+  usage sync requests.
+- [@reidliu41](https://github.com/reidliu41) for showing startup progress in the
+  desktop loading screen.
+- [@gordonwoodhull](https://github.com/gordonwoodhull) for preserving scroll
+  position during live refreshes while using in-session find.
+- [@azylman](https://github.com/azylman) for keeping only push-window
+  fingerprints in PostgreSQL push boundary state.
+- [@lokkju](https://github.com/lokkju) for updating hosted PostgreSQL runtime
+  role grant documentation.
 
 ## 0.47.0
 
@@ -3931,7 +4536,7 @@ ______________________________________________________________________
 
 **New features**
 
-- Add a [Trends page](/docs/usage/#trends) for ad-hoc term-frequency line charts
+- Add a Trends page for ad-hoc term-frequency line charts
     over your session history. Plot up to 12 terms — each with optional
     pipe-separated variants like `cat|cats` — at day, week, or month
     granularity, and optionally normalize counts by message volume. Backed by

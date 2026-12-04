@@ -186,8 +186,10 @@ func newServeCommandWithDaemonDeps(deps daemonCommandDeps) *cobra.Command {
 		Long: "Start the web UI, API, and session sync in one server process.\n\n" +
 			"Runs in the foreground unless --background is set. `agentsview daemon\n" +
 			"start` starts this same server in the background using saved configuration.\n" +
-			"If a compatible server is already running, serve reports its URL and exits\n" +
-			"with status 1 so a service manager retries; --background exits with status 0.\n" +
+			"Foreground serve replaces a same-version temporary background server.\n" +
+			"If a compatible server from `daemon start` or another\n" +
+			"foreground serve is running, serve reports its URL and exits with\n" +
+			"status 1 so a service manager retries; --background exits with status 0.\n" +
 			"Stopping the server also stops its background sync and file watchers.",
 		Example: "  agentsview serve --no-browser\n" +
 			"  agentsview serve --background",
@@ -213,7 +215,6 @@ func newServeCommandWithDaemonDeps(deps daemonCommandDeps) *cobra.Command {
 			}
 			return runServeLoop(cmd.Context(), mustLoadConfig(cmd), serveOptions{
 				ReplaceDaemon:   replace,
-				NoSyncExplicit:  cmd.Flags().Changed("no-sync"),
 				SkipInitialSync: skipInitialSync,
 				BasePath:        basePath,
 				Pprof:           pprofEnabled,
@@ -327,13 +328,14 @@ func newServeStopCommand() *cobra.Command {
 		Short: "Stop the server, including sync and file watchers",
 		Long: "Stop the server and its background work, including a server started\n" +
 			"by `agentsview daemon start` or automatically by a CLI command.\n\n" +
-			"This also stops read-only PostgreSQL servers for the data directory.\n" +
+			"This also stops read-only PostgreSQL and ClickHouse servers for the data\n" +
+			"directory.\n" +
 			"Use `agentsview daemon stop` to stop only the writable server.",
 		Example:      "  agentsview serve stop",
 		SilenceUsage: true,
 		Args:         cobra.NoArgs,
 		Run: func(cmd *cobra.Command, args []string) {
-			runServeStop(mustLoadConfig(cmd))
+			runServeStop(cmd.Context(), mustLoadConfig(cmd))
 		},
 	}
 }
@@ -345,7 +347,7 @@ func newServeRestartCommand(deps daemonCommandDeps) *cobra.Command {
 		Long: "Restart only the writable SQLite background daemon using settings " +
 			"from config.toml.\n\n" +
 			"Unlike `agentsview serve stop`, this command intentionally leaves " +
-			"read-only PostgreSQL servers running.",
+			"read-only PostgreSQL and ClickHouse servers running.",
 		Example:      "  agentsview serve restart",
 		SilenceUsage: true,
 		Args:         cobra.NoArgs,
@@ -784,7 +786,7 @@ func newActivityReportCommand() *cobra.Command {
 func newPGCommand() *cobra.Command {
 	cmd := newReplicaCommand(
 		pgReplica{}, newPGVectorsCommand(), newPGServiceCommand(),
-		newPGHostedProvisionCommand(), newPGRawReparseCommand(),
+		newPGHostedProvisionCommand(), newPGRawReparseCommand(), newPGToolSearchIndexCommand(),
 	)
 	cmd.Long = "Mirror archived SQLite data to PostgreSQL and serve the mirror through a read-only API. " +
 		"Configure a PostgreSQL target before pushing or inspecting status. " +
@@ -877,6 +879,7 @@ func writeRootHelp(w io.Writer, root *cobra.Command) {
 	fmt.Fprintln(w, "  CURSOR_PROJECTS_DIR     Cursor projects directory")
 	fmt.Fprintln(w, "  IFLOW_DIR               iFlow projects directory")
 	fmt.Fprintln(w, "  FX_SESSIONS_DIR         fx sessions directory")
+	fmt.Fprintln(w, "  FACTORY_DIR             Factory Droid sessions directory")
 	fmt.Fprintln(w, "  JUNIE_DIR               Junie sessions directory")
 	fmt.Fprintln(w, "  JUNIE_HOME              Junie home (re-roots sessions directory)")
 	fmt.Fprintln(w, "  AMP_DIR                 Amp threads directory")
@@ -897,7 +900,8 @@ func writeRootHelp(w io.Writer, root *cobra.Command) {
 	fmt.Fprintln(w, "  DSH_HOME                DeepSeek Harness home directory")
 	fmt.Fprintln(w, "  QCLAW_DIR               QClaw agents directory")
 	fmt.Fprintln(w, "  WORKBUDDY_PROJECTS_DIR  WorkBuddy projects directory")
-	fmt.Fprintln(w, "  CODEBUDDY_DIR           CodeBuddy data directory")
+	fmt.Fprintln(w, "  CODEBUDDY_DIR           CodeBuddy data directories")
+	fmt.Fprintln(w, "  CODEBUDDY_CONFIG_DIR    CodeBuddy CLI and IDE 5.x home")
 	fmt.Fprintln(w, "  PIEBALD_DIR             Piebald data directory")
 	fmt.Fprintln(w, "  AGENTSVIEW_DATA_DIR     Data directory (database, config)")
 	fmt.Fprintln(w, "  AGENTSVIEW_AUTH_TOKEN   Bearer token for the local daemon and its clients")

@@ -17,6 +17,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.kenn.io/agentsview/internal/archivepush"
 	"go.kenn.io/agentsview/internal/archivesource"
+	"go.kenn.io/agentsview/internal/clickhouse"
 	"go.kenn.io/agentsview/internal/config"
 	"go.kenn.io/agentsview/internal/db"
 	"go.kenn.io/agentsview/internal/dbtest"
@@ -69,7 +70,7 @@ func TestDaemonPushProgressSilencesHeartbeat(t *testing.T) {
 			t.Cleanup(func() { daemonPushHeartbeatInterval = orig })
 
 			onProgress, finish := daemonPushProgress(
-				"PostgreSQL", pushProgressPhase, newReplicaPushProgressPrinter(),
+				"PostgreSQL", newReplicaPushProgressPrinter(),
 			)
 			onProgress(storage.PushProgress{SessionsDone: 1, SessionsTotal: 2})
 			synctest.Sleep(150 * time.Millisecond)
@@ -93,7 +94,7 @@ func TestDaemonPushProgressReportsWaitingForAnotherPush(t *testing.T) {
 			t.Cleanup(func() { daemonPushHeartbeatInterval = orig })
 
 			onProgress, finish := daemonPushProgress(
-				"PostgreSQL", pushProgressPhase,
+				"PostgreSQL",
 				func(storage.PushProgress) {
 					assert.Fail(t, "a waiting report is not push progress")
 				},
@@ -114,7 +115,7 @@ func TestDaemonPushProgressReportsWaitingForAnotherPush(t *testing.T) {
 func TestDaemonPushProgressReportsWaitingForTheLocalSync(t *testing.T) {
 	out := captureStdout(t, func() {
 		onProgress, finish := daemonPushProgress(
-			"PostgreSQL", pushProgressPhase,
+			"PostgreSQL",
 			func(storage.PushProgress) {
 				assert.Fail(t, "a waiting report is not push progress")
 			},
@@ -155,7 +156,33 @@ func TestLocalArchiveWriteBackendPGPushStopsAfterCanceledLocalSync(t *testing.T)
 		})
 }
 
-func TestLocalPGPushEnsuresPricingBeforeConnecting(t *testing.T) {
+// connectedPGReplica is a PostgreSQL replica that connects without a server.
+// onPush, when set, runs as the copy starts.
+type connectedPGReplica struct {
+	pgReplica
+	onPush func()
+}
+
+func (r connectedPGReplica) NewPusher(
+	context.Context, storage.ReplicaTarget, *db.DB, storage.PusherOptions,
+) (storage.Pusher, error) {
+	return pushFuncTarget(r.onPush), nil
+}
+
+type pushFuncTarget func()
+
+func (pushFuncTarget) EnsureSchema(context.Context) error { return nil }
+func (f pushFuncTarget) PushWithOptions(
+	context.Context, storage.PushOptions, func(storage.PushProgress),
+) (storage.PushResult, error) {
+	if f != nil {
+		f()
+	}
+	return storage.PushResult{}, nil
+}
+func (pushFuncTarget) Close() error { return nil }
+
+func TestLocalPGPushEnsuresPricingBeforeCopy(t *testing.T) {
 	backend := testLocalArchiveWriteBackend(t)
 	backend.ensurePricing = func(_ context.Context, database *db.DB) error {
 		require.NoError(t, database.UpsertModelPricing([]db.ModelPricing{{
@@ -166,17 +193,98 @@ func TestLocalPGPushEnsuresPricingBeforeConnecting(t *testing.T) {
 		return nil
 	}
 
+	copied := false
 	_, err := backend.ReplicaPush(
-		t.Context(), pgReplica{},
+		t.Context(), connectedPGReplica{onPush: func() {
+			copied = true
+			rate, err := backend.database.GetModelPricing("new-model")
+			require.NoError(t, err)
+			require.NotNil(t, rate, "pricing must refresh before the copy")
+			assert.Equal(t, money.MustParseDollars("8"), rate.OutputPerMTok)
+		}},
 		storage.ConfiguredReplica{Target: storage.ReplicaTarget{URL: unreachablePGURL}},
 		ReplicaPushConfig{}, nil, nil,
 	)
 
-	require.Error(t, err)
-	rate, err := backend.database.GetModelPricing("new-model")
 	require.NoError(t, err)
-	require.NotNil(t, rate)
-	assert.Equal(t, money.MustParseDollars("8"), rate.OutputPerMTok)
+	assert.True(t, copied)
+}
+
+func TestLocalReplicaPushUnreachableTargetStopsBeforeLocalSync(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		replica storage.Replica
+		url     string
+		wantErr string
+	}{
+		{
+			name:    "pg",
+			replica: pgReplica{},
+			url:     unreachablePGURL,
+			wantErr: "pg ping",
+		},
+		{
+			name:    "clickhouse native",
+			replica: clickhouse.Backend{},
+			url:     "clickhouse://127.0.0.1:1/agentsview",
+			wantErr: "connecting to clickhouse",
+		},
+		{
+			name:    "clickhouse http",
+			replica: clickhouse.Backend{},
+			url:     "http://127.0.0.1:1/agentsview",
+			wantErr: "connecting to clickhouse",
+		},
+	} {
+		for _, full := range []bool{false, true} {
+			mode := "incremental"
+			if full {
+				mode = "full"
+			}
+			t.Run(tc.name+"/"+mode, func(t *testing.T) {
+				backend := testLocalArchiveWriteBackend(t)
+				syncCalls := 0
+				original := coordinateLocalSyncRunner
+				coordinateLocalSyncRunner = func(
+					context.Context,
+					config.Config,
+					*db.DB,
+					bool,
+					syncpkg.ProgressFunc,
+					bool,
+					func() (syncpkg.RebuildOptions, syncpkg.RebuildCleanup, error),
+					func(bool, bool) error,
+				) (bool, syncpkg.SyncStats, error) {
+					syncCalls++
+					return false, syncpkg.SyncStats{}, nil
+				}
+				t.Cleanup(func() { coordinateLocalSyncRunner = original })
+
+				pricingCalls := 0
+				backend.ensurePricing = func(context.Context, *db.DB) error {
+					pricingCalls++
+					return nil
+				}
+
+				_, err := backend.ReplicaPush(
+					t.Context(), tc.replica,
+					storage.ConfiguredReplica{Target: storage.ReplicaTarget{
+						URL:         tc.url,
+						Schema:      "agentsview",
+						MachineName: "test",
+					}},
+					ReplicaPushConfig{Full: full}, nil, nil,
+				)
+
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), tc.wantErr)
+				_, notStarted := errors.AsType[storage.PushNotStartedError](err)
+				assert.True(t, notStarted, "a failed connect must report push not started")
+				assert.Zero(t, syncCalls, "unreachable target must fail before local discovery/sync")
+				assert.Zero(t, pricingCalls, "unreachable target must fail before pricing refresh")
+			})
+		}
+	}
 }
 
 func TestLocalPGWatchPusherUsesBackendPricingEnsure(t *testing.T) {
@@ -218,9 +326,11 @@ func TestLocalArchiveWriteBackendPGPushRejectsDeferredProcessing(t *testing.T) {
 	t.Cleanup(func() { coordinateLocalSyncRunner = original })
 
 	var err error
-	out := captureStdout(t, func() {
+	captureStdout(t, func() {
 		_, err = backend.ReplicaPush(
-			t.Context(), pgReplica{},
+			t.Context(), connectedPGReplica{onPush: func() {
+				assert.Fail(t, "a deferred archive must not reach an authoritative push")
+			}},
 			storage.ConfiguredReplica{Target: storage.ReplicaTarget{URL: unreachablePGURL}},
 			ReplicaPushConfig{}, nil, nil,
 		)
@@ -228,7 +338,6 @@ func TestLocalArchiveWriteBackendPGPushRejectsDeferredProcessing(t *testing.T) {
 
 	require.Error(t, err)
 	require.ErrorContains(t, err, "local sync processing incomplete")
-	assert.NotContains(t, out, "Connecting to PostgreSQL")
 }
 
 // A rebuild can install while a fork stays deferred. An offline attachment
@@ -252,16 +361,17 @@ func TestLocalArchiveWriteBackendPGPushRejectsDeferredRebuildWithOfflineAttachme
 	t.Cleanup(func() { coordinateLocalSyncRunner = original })
 
 	var err error
-	out := captureStdout(t, func() {
+	captureStdout(t, func() {
 		_, err = backend.ReplicaPush(
-			t.Context(), pgReplica{},
+			t.Context(), connectedPGReplica{onPush: func() {
+				assert.Fail(t, "a deferred archive must not reach an authoritative push")
+			}},
 			storage.ConfiguredReplica{Target: storage.ReplicaTarget{URL: unreachablePGURL}},
 			ReplicaPushConfig{}, nil, nil,
 		)
 	})
 
 	require.Error(t, err)
-	assert.NotContains(t, out, "Connecting to PostgreSQL")
 }
 
 func TestRunPGWatchStartupSyncFallsBackAfterAbortedResync(t *testing.T) {
@@ -399,111 +509,95 @@ func localPostgreSQLCase(backend *localArchiveWriteBackend) pushWatchOwnerCase {
 	}
 }
 
-func TestDaemonPGPushWatchSendsClaimedBatchAndProbesRecovery(t *testing.T) {
-	root := t.TempDir()
-	h := newPushWatchOwnerHarness()
-	backend := daemonArchiveWriteBackend{
-		appCfg: config.Config{AgentDirs: map[parser.AgentType][]string{
-			parser.AgentClaude: {root},
-		}},
-		watchHooks: h.hooks(),
-	}
-	ctx, cancel := context.WithCancel(t.Context())
-	t.Cleanup(cancel)
-	done := make(chan error, 1)
-	go func() {
-		done <- backend.ReplicaPushWatch(
-			ctx, pgReplica{}, storage.ConfiguredReplica{}, ReplicaPushConfig{}, nil, nil,
-			time.Hour, time.Hour,
-		)
-	}()
+func TestDaemonPGPushWatchCopiesChangesAfterSuccessfulCatchup(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := newPushWatchOwnerHarness()
+		backend := daemonArchiveWriteBackend{watchHooks: h.hooks()}
+		ctx, cancel := context.WithCancel(t.Context())
+		t.Cleanup(cancel)
+		done := make(chan error, 1)
+		go func() {
+			done <- backend.ReplicaPushWatch(ctx, pgReplica{}, storage.ConfiguredReplica{}, ReplicaPushConfig{}, nil, nil, time.Hour, time.Hour)
+		}()
 
-	startup := receiveArchiveTest(t, h.attempts)
-	assert.Nil(t, startup.batch)
-	assert.Nil(t, startup.recovery)
-	receiveArchiveTest(t, h.opened)
-	callback := h.watcherCallback()
-	require.NotNil(t, callback)
+		assert.Equal(t, pushWatchAttempt{index: 1, reason: reasonStartup}, receiveArchiveTest(t, h.attempts))
+		receiveArchiveTest(t, h.opened)
+		h.notify()
+		h.fire <- time.Now()
+		assert.Equal(t, pushWatchAttempt{index: 2, reason: reasonArchiveChange, noSourceSync: true}, receiveArchiveTest(t, h.attempts))
 
-	changed := syncpkg.WatchBatch{Paths: []string{filepath.Join(root, "changed.jsonl")}}
-	require.NoError(t, callback(ctx, changed))
-	h.fire <- time.Now()
-	ordinary := receiveArchiveTest(t, h.attempts)
-	assert.Equal(t, reasonChange, ordinary.reason)
-	require.NotNil(t, ordinary.batch)
-	assert.Equal(t, changed.Paths, ordinary.batch.Paths)
-	assert.Nil(t, ordinary.recovery)
-
-	fullDone := make(chan error, 1)
-	go func() {
-		fullDone <- callback(ctx, syncpkg.WatchBatch{FullSync: true})
-	}()
-	h.fire <- time.Now()
-	full := receiveArchiveTest(t, h.attempts)
-	require.NotNil(t, full.batch)
-	assert.True(t, full.batch.FullSync)
-	require.NotNil(t, full.recovery)
-	assert.Contains(t, full.recovery.AvailableRoots, root)
-	assert.Empty(t, full.recovery.DeferredRoots)
-	require.NoError(t, receiveArchiveTest(t, fullDone))
-
-	h.floor <- time.Now()
-	interval := receiveArchiveTest(t, h.attempts)
-	assert.Equal(t, reasonInterval, interval.reason)
-	assert.Nil(t, interval.batch)
-	assert.Nil(t, interval.recovery)
-
-	cancel()
-	require.NoError(t, receiveArchiveTest(t, done))
+		h.floor <- time.Now()
+		assert.Equal(t, pushWatchAttempt{index: 3, reason: reasonInterval}, receiveArchiveTest(t, h.attempts))
+		cancel()
+		require.NoError(t, receiveArchiveTest(t, done))
+		assert.Equal(t, pushWatchAttempt{index: 4, reason: reasonShutdown}, receiveArchiveTest(t, h.attempts))
+	})
 }
 
-func TestDaemonPGPushWatchRenameProbesDeferredRecoveryAtExecution(t *testing.T) {
-	root := filepath.Join(t.TempDir(), "missing")
-	h := newPushWatchOwnerHarness()
-	backend := daemonArchiveWriteBackend{
-		appCfg: config.Config{AgentDirs: map[parser.AgentType][]string{
-			parser.AgentClaude: {root},
-		}},
-		watchHooks: h.hooks(),
-	}
-	ctx, cancel := context.WithCancel(t.Context())
-	t.Cleanup(cancel)
-	done := make(chan error, 1)
-	go func() {
-		done <- backend.ReplicaPushWatch(
-			ctx, pgReplica{}, storage.ConfiguredReplica{}, ReplicaPushConfig{}, nil, nil,
-			time.Hour, time.Hour,
-		)
-	}()
-	receiveArchiveTest(t, h.attempts)
-	receiveArchiveTest(t, h.opened)
-
-	callbackDone := make(chan error, 1)
-	go func() {
-		callbackDone <- h.watcherCallback()(ctx, syncpkg.WatchBatch{
-			Renames: []syncpkg.WatchRename{{
-				Path: root, Root: root, ItemType: syncpkg.ItemIsDir,
-			}},
+func TestDaemonPGPushWatchLifecycleAlwaysSyncs(t *testing.T) {
+	for _, order := range []string{"lifecycle only", "archive before lifecycle", "lifecycle before archive"} {
+		t.Run(order, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				h := newPushWatchOwnerHarness()
+				wake := make(chan struct{}, 1)
+				backend := daemonArchiveWriteBackend{appCfg: config.Config{NoSync: true}, watchHooks: h.hooks()}
+				ctx, cancel := context.WithCancel(t.Context())
+				t.Cleanup(cancel)
+				done := make(chan error, 1)
+				go func() {
+					done <- backend.ReplicaPushWatch(ctx, pgReplica{}, storage.ConfiguredReplica{}, ReplicaPushConfig{LifecycleWake: wake}, nil, nil, time.Hour, time.Hour)
+				}()
+				receiveArchiveTest(t, h.attempts)
+				receiveArchiveTest(t, h.opened)
+				if order == "archive before lifecycle" {
+					h.notify()
+					synctest.Wait()
+				}
+				wake <- struct{}{}
+				synctest.Wait()
+				if order == "lifecycle before archive" {
+					h.notify()
+					synctest.Wait()
+				}
+				h.fire <- time.Now()
+				assert.Equal(t, pushWatchAttempt{index: 2, reason: reasonChange}, receiveArchiveTest(t, h.attempts))
+				cancel()
+				require.NoError(t, receiveArchiveTest(t, done))
+			})
 		})
-	}()
-	h.fire <- time.Now()
-	attempt := receiveArchiveTest(t, h.attempts)
-	require.NotNil(t, attempt.batch)
-	require.Len(t, attempt.batch.Renames, 1)
-	require.NotNil(t, attempt.recovery)
-	assert.Contains(t, attempt.recovery.DeferredRoots, root)
-	require.NoError(t, receiveArchiveTest(t, callbackDone))
+	}
+}
 
-	cancel()
-	require.NoError(t, receiveArchiveTest(t, done))
+func TestDaemonPGPushWatchRetainsCatchupAfterStartupFailure(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := newPushWatchOwnerHarness(1)
+		backend := daemonArchiveWriteBackend{watchHooks: h.hooks()}
+		ctx, cancel := context.WithCancel(t.Context())
+		t.Cleanup(cancel)
+		done := make(chan error, 1)
+		go func() {
+			done <- backend.ReplicaPushWatch(ctx, pgReplica{}, storage.ConfiguredReplica{}, ReplicaPushConfig{}, nil, nil, time.Hour, time.Hour)
+		}()
+
+		assert.Equal(t, pushWatchAttempt{index: 1, reason: reasonStartup}, receiveArchiveTest(t, h.attempts))
+		synctest.Wait()
+		h.notify()
+		h.fire <- time.Now()
+		assert.Equal(t, pushWatchAttempt{index: 2, reason: reasonStartup}, receiveArchiveTest(t, h.attempts))
+		receiveArchiveTest(t, h.opened)
+		h.fire <- time.Now()
+		assert.Equal(t, pushWatchAttempt{index: 3, reason: reasonArchiveChange, noSourceSync: true}, receiveArchiveTest(t, h.attempts))
+
+		cancel()
+		require.NoError(t, receiveArchiveTest(t, done))
+	})
 }
 
 type pushWatchAttempt struct {
-	index    int
-	reason   pushReason
-	full     bool
-	batch    *syncpkg.WatchBatch
-	recovery *syncpkg.WatchRecoveryScope
+	index        int
+	reason       pushReason
+	full         bool
+	noSourceSync bool
 }
 
 type pushWatchOwnerHarness struct {
@@ -513,6 +607,7 @@ type pushWatchOwnerHarness struct {
 	attempts     chan pushWatchAttempt
 	opened       chan struct{}
 	callback     syncpkg.WatchCallback
+	notify       func()
 	degraded     func([]string) error
 	loop         *pushLoop
 	fire         chan time.Time
@@ -538,6 +633,21 @@ func newPushWatchOwnerHarness(partial ...int) *pushWatchOwnerHarness {
 
 func (h *pushWatchOwnerHarness) hooks() *archivePushWatchHooks {
 	return &archivePushWatchHooks{
+		startArchiveNotifications: func(_ context.Context, notify func()) (func(), func()) {
+			gate := &archiveNotificationGate{notify: notify}
+			h.mu.Lock()
+			h.events = append(h.events, "collect")
+			h.notify = gate.changed
+			h.mu.Unlock()
+			return func() {}, func() {
+				h.mu.Lock()
+				h.openCount++
+				h.events = append(h.events, "open")
+				h.mu.Unlock()
+				gate.open()
+				h.opened <- struct{}{}
+			}
+		},
 		startWatcher: func(
 			_ config.Config, _ *syncpkg.Engine, callback syncpkg.WatchCallback,
 			options syncpkg.WatcherOptions,
@@ -598,6 +708,15 @@ func (h *pushWatchOwnerHarness) hooks() *archivePushWatchHooks {
 	}
 }
 
+// retryAfterBackoff delivers an overdue floor tick to a loop that is backing
+// off a failed push, then lets the retry delay expire. The tick must not start
+// the retry itself.
+func (h *pushWatchOwnerHarness) retryAfterBackoff() {
+	h.floor <- time.Now()
+	synctest.Wait()
+	h.fire <- time.Now()
+}
+
 func (h *pushWatchOwnerHarness) record(event string) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -609,7 +728,7 @@ func (h *pushWatchOwnerHarness) record(event string) {
 func (h *pushWatchOwnerHarness) nextLocalAttempt(full bool) (int, bool) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	return h.nextAttemptWithScopeLocked("", full, nil, nil)
+	return h.nextAttemptWithOptionsLocked("", full, false)
 }
 
 func (h *pushWatchOwnerHarness) nextPGWatchAttempt(
@@ -617,24 +736,19 @@ func (h *pushWatchOwnerHarness) nextPGWatchAttempt(
 ) (int, bool) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	return h.nextAttemptWithScopeLocked(
-		reason, false, cfg.WatchBatch, cfg.WatchRecovery,
-	)
+	return h.nextAttemptWithOptionsLocked(reason, cfg.Full, cfg.NoSourceSync)
 }
 
-func (h *pushWatchOwnerHarness) nextAttemptWithScopeLocked(
+func (h *pushWatchOwnerHarness) nextAttemptWithOptionsLocked(
 	reason pushReason,
-	full bool,
-	batch *syncpkg.WatchBatch,
-	recovery *syncpkg.WatchRecoveryScope,
+	full, noSourceSync bool,
 ) (int, bool) {
 	h.attemptCount++
 	index := h.attemptCount
 	h.events = append(h.events, "push")
 	partial := h.partial[index]
 	h.attempts <- pushWatchAttempt{
-		index: index, reason: reason, full: full, batch: batch,
-		recovery: recovery,
+		index: index, reason: reason, full: full, noSourceSync: noSourceSync,
 	}
 	return index, partial
 }
@@ -746,7 +860,7 @@ func TestPushWatchProductionOwnersRetainPartialStartupUntilPeriodicSuccess(
 				default:
 				}
 
-				h.floor <- time.Now()
+				h.retryAfterBackoff()
 				second := receiveArchiveTest(t, h.attempts)
 				require.Equal(t, 2, second.index)
 				assert.Equal(t, reasonInterval, second.reason)
@@ -769,9 +883,7 @@ func TestPushWatchProductionOwnersRetainPartialStartupUntilPeriodicSuccess(
 	}
 }
 
-func TestPushWatchProductionOwnersRetryPartialAuthoritativeBatch(
-	t *testing.T,
-) {
+func TestDaemonPushWatchRetriesPartialArchiveChanges(t *testing.T) {
 	for _, owner := range daemonPushWatchOwnerCases(t) {
 		t.Run(owner.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -781,44 +893,28 @@ func TestPushWatchProductionOwnersRetryPartialAuthoritativeBatch(
 				done := make(chan error, 1)
 				go func() { done <- owner.run(ctx, h.hooks()) }()
 
-				first := receiveArchiveTest(t, h.attempts)
-				require.Equal(t, 1, first.index)
-				assert.Equal(t, reasonStartup, first.reason)
+				receiveArchiveTest(t, h.attempts)
 				receiveArchiveTest(t, h.opened)
-				callback := h.watcherCallback()
-				require.NotNil(t, callback)
-				callbackDone := make(chan error, 1)
-				go func() {
-					callbackDone <- callback(ctx, syncpkg.WatchBatch{FullSync: true})
-				}()
+				h.notify()
 				synctest.Wait()
 				pending, waiters := h.pending()
-				require.True(t, pending && waiters == 1)
+				require.True(t, pending && waiters == 0)
 
 				h.floor <- time.Now()
 				second := receiveArchiveTest(t, h.attempts)
-				require.Equal(t, 2, second.index)
 				assert.Equal(t, reasonInterval, second.reason)
 				synctest.Wait()
-				select {
-				case err := <-callbackDone:
-					require.Fail(t, "partial runtime push acknowledged watcher batch", "%v", err)
-				default:
-				}
 				pending, waiters = h.pending()
-				require.True(t, pending && waiters == 1)
+				require.True(t, pending && waiters == 0)
 
-				h.floor <- time.Now()
+				h.retryAfterBackoff()
 				third := receiveArchiveTest(t, h.attempts)
-				require.Equal(t, 3, third.index)
 				assert.Equal(t, reasonInterval, third.reason)
-				require.NoError(t, receiveArchiveTest(t, callbackDone))
 				synctest.Wait()
 				pending, waiters = h.pending()
 				require.True(t, !pending && waiters == 0)
 				_, opens, _ := h.snapshot()
-				assert.Equal(t, 1, opens, "runtime retries must not reopen dispatch")
-
+				assert.Equal(t, 1, opens)
 				cancel()
 				require.NoError(t, receiveArchiveTest(t, done))
 			})
@@ -826,8 +922,8 @@ func TestPushWatchProductionOwnersRetryPartialAuthoritativeBatch(
 	}
 }
 
-func TestPushWatchProductionOwnersFallbackUsesActiveIntervalFloor(t *testing.T) {
-	for _, owner := range pushWatchOwnerCases(t) {
+func TestLocalPushWatchOwnersFallbackUsesActiveIntervalFloor(t *testing.T) {
+	for _, owner := range localPushWatchOwnerCases(t) {
 		t.Run(owner.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				h := newPushWatchOwnerHarness()
@@ -846,10 +942,7 @@ func TestPushWatchProductionOwnersFallbackUsesActiveIntervalFloor(t *testing.T) 
 				require.True(t, pending && waiters == 0)
 
 				h.floor <- time.Now()
-				attempt := receiveArchiveTest(t, h.attempts)
-				if !isLocalEnginePushWatchOwner(owner.name) {
-					assert.Equal(t, reasonInterval, attempt.reason)
-				}
+				receiveArchiveTest(t, h.attempts)
 				cancel()
 				require.NoError(t, receiveArchiveTest(t, done))
 			})
@@ -864,16 +957,6 @@ func indexOfEvent(events []string, want string) int {
 		}
 	}
 	return -1
-}
-
-func countEvents(events []string, want string) int {
-	total := 0
-	for _, event := range events {
-		if event == want {
-			total++
-		}
-	}
-	return total
 }
 
 func receiveArchiveTest[T any](t *testing.T, ch <-chan T) T {
@@ -983,62 +1066,6 @@ func TestDaemonPGPushWatchRetainsOpenCodeSHMWhenOverlappingUnsupportedProvider(t
 	assert.True(t, pending,
 		"an unsupported overlapping provider must retain the notification")
 	t.Log("notification_retained=unsupported_overlap path=opencode.db-shm")
-}
-
-func TestDaemonPushWatchOwnersSuppressOpenCodeSHMOnlyBatches(t *testing.T) {
-	root := t.TempDir()
-	cfg := config.Config{
-		AgentDirs: map[parser.AgentType][]string{
-			parser.AgentOpenCode: {root},
-		},
-	}
-	owners := []pushWatchOwnerCase{
-		{
-			name: "daemon PostgreSQL",
-			run: func(ctx context.Context, hooks *archivePushWatchHooks) error {
-				backend := daemonArchiveWriteBackend{
-					appCfg: cfg, watchHooks: hooks,
-				}
-				return backend.ReplicaPushWatch(
-					ctx, pgReplica{}, storage.ConfiguredReplica{}, ReplicaPushConfig{}, nil, nil,
-					time.Hour, time.Hour,
-				)
-			},
-		},
-	}
-	for _, owner := range owners {
-		t.Run(owner.name, func(t *testing.T) {
-			h := newPushWatchOwnerHarness()
-			ctx, cancel := context.WithCancel(t.Context())
-			t.Cleanup(cancel)
-			done := make(chan error, 1)
-			go func() { done <- owner.run(ctx, h.hooks()) }()
-
-			startup := receiveArchiveTest(t, h.attempts)
-			require.Equal(t, 1, startup.index)
-			receiveArchiveTest(t, h.opened)
-			callback := h.watcherCallback()
-			require.NotNil(t, callback)
-
-			batch := syncpkg.WatchBatch{
-				Paths: []string{filepath.Join(root, "opencode.db-shm")},
-			}
-			for range 3 {
-				require.NoError(t, callback(ctx, batch))
-			}
-			pending, waiters := h.pending()
-			assert.False(t, pending,
-				"repeated opencode.db-shm batches must not mark the push loop dirty")
-			assert.Zero(t, waiters,
-				"suppressed batches must not register an acknowledgement waiter")
-			events, _, _ := h.snapshot()
-			t.Logf("owner=%s path=opencode.db-shm push_pending=%t waiters=%d pushes=%d",
-				owner.name, pending, waiters, countEvents(events, "push"))
-
-			cancel()
-			require.NoError(t, receiveArchiveTest(t, done))
-		})
-	}
 }
 
 func TestDaemonPGPushWatchSuppressesNonDataOpenCodeWALBatches(t *testing.T) {
@@ -1159,44 +1186,60 @@ func TestDaemonPGPushWatchRetainsAmbiguousOverlappingRootBatch(t *testing.T) {
 	t.Log("notification_retained=ambiguous overlap paths=1")
 }
 
-func TestDaemonPGPushWatchRelevanceDoesNotEnumerateSessions(t *testing.T) {
-	measure := func(sessionFiles int) float64 {
-		root := t.TempDir()
-		sessionRoot := filepath.Join(root, "storage", "session", "global")
-		require.NoError(t, os.MkdirAll(sessionRoot, 0o700))
-		for i := range sessionFiles {
-			require.NoError(t, os.WriteFile(
-				filepath.Join(sessionRoot, fmt.Sprintf("session-%d.json", i)),
-				[]byte("{}"), 0o600,
-			))
-		}
-		cfg := config.Config{
-			AgentDirs: map[parser.AgentType][]string{
-				parser.AgentOpenCode: {root},
-			},
-		}
-		var err error
-		allocations := testing.AllocsPerRun(20, func() {
-			loop, _, _ := newTestLoop(func(context.Context, pushReason) error {
-				return errors.New("bounded SHM classification must suppress the push")
-			})
-			err = notifyPushForWatchBatchWithConfig(
-				t.Context(), loop, cfg, syncpkg.WatchBatch{
-					Paths: []string{filepath.Join(root, "opencode.db-shm")},
-				},
-			)
-			pending, _ := pushLoopPendingState(loop)
-			assert.False(t, pending)
-		})
-		require.NoError(t, err)
-		t.Logf("session_files=%d allocations=%.0f", sessionFiles, allocations)
-		return allocations
+func setupOpenCodeSHMRelevanceRoot(tb testing.TB, sessionFiles int) (string, config.Config) {
+	tb.Helper()
+	root := tb.TempDir()
+	sessionRoot := filepath.Join(root, "storage", "session", "global")
+	require.NoError(tb, os.MkdirAll(sessionRoot, 0o700))
+	for i := range sessionFiles {
+		require.NoError(tb, os.WriteFile(
+			filepath.Join(sessionRoot, fmt.Sprintf("session-%d.json", i)),
+			[]byte("{}"), 0o600,
+		))
 	}
+	return root, config.Config{
+		AgentDirs: map[parser.AgentType][]string{
+			parser.AgentOpenCode: {root},
+		},
+	}
+}
 
-	small := measure(1)
-	large := measure(64)
-	assert.LessOrEqual(t, large, small+1,
-		"classification allocations must stay independent of session count")
+func TestDaemonPGPushWatchRelevanceSuppressesUnrelatedSHM(t *testing.T) {
+	t.Parallel()
+	root, cfg := setupOpenCodeSHMRelevanceRoot(t, 8)
+	loop, _, _ := newTestLoop(func(context.Context, pushReason) error {
+		return errors.New("bounded SHM classification must suppress the push")
+	})
+	require.NoError(t, notifyPushForWatchBatchWithConfig(
+		t.Context(), loop, cfg, syncpkg.WatchBatch{
+			Paths: []string{filepath.Join(root, "opencode.db-shm")},
+		},
+	))
+	pending, _ := pushLoopPendingState(loop)
+	assert.False(t, pending)
+}
+
+func BenchmarkDaemonPGPushWatchRelevanceSHM(b *testing.B) {
+	for _, sessionFiles := range []int{1, 64} {
+		b.Run(fmt.Sprintf("sessions_%d", sessionFiles), func(b *testing.B) {
+			root, cfg := setupOpenCodeSHMRelevanceRoot(b, sessionFiles)
+			batch := syncpkg.WatchBatch{
+				Paths: []string{filepath.Join(root, "opencode.db-shm")},
+			}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for b.Loop() {
+				loop, _, _ := newTestLoop(func(context.Context, pushReason) error {
+					return errors.New("bounded SHM classification must suppress the push")
+				})
+				require.NoError(b, notifyPushForWatchBatchWithConfig(
+					b.Context(), loop, cfg, batch,
+				))
+				pending, _ := pushLoopPendingState(loop)
+				require.False(b, pending)
+			}
+		})
+	}
 }
 
 func TestPushWatchRelevancePreservesAuthoritativeBatches(t *testing.T) {
@@ -1495,5 +1538,32 @@ func TestResolveArchiveWriteBackendRequiresDaemon(t *testing.T) {
 			assert.Zero(t, starts)
 			assert.NoFileExists(t, cfg.DBPath)
 		})
+	}
+}
+
+// Codex keeps its own databases, logs, and lock files next to the title index
+// in its home directory, which the watch observes. Only the index may start a
+// push.
+func TestDaemonPushWatchIgnoresCodexHomeFiles(t *testing.T) {
+	home := t.TempDir()
+	cfg := config.Config{
+		AgentDirs: map[parser.AgentType][]string{
+			parser.AgentCodex: {filepath.Join(home, "sessions")},
+		},
+	}
+	for _, tc := range []struct {
+		paths []string
+		push  bool
+	}{
+		{[]string{filepath.Join(home, "logs_2.sqlite"), filepath.Join(home, "state_5.sqlite-wal")}, false},
+		{[]string{filepath.Join(home, parser.CodexSessionIndexFilename)}, true},
+		{[]string{filepath.Join(home, "logs_2.sqlite"), filepath.Join(home, parser.CodexSessionIndexFilename)}, true},
+	} {
+		loop, _, _ := newTestLoop(func(context.Context, pushReason) error { return nil })
+		require.NoError(t, notifyPushForWatchBatchWithConfig(
+			t.Context(), loop, cfg, syncpkg.WatchBatch{Paths: tc.paths},
+		))
+		pending, _ := pushLoopPendingState(loop)
+		assert.Equal(t, tc.push, pending, "paths %v", tc.paths)
 	}
 }

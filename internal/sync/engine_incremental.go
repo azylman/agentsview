@@ -1,6 +1,7 @@
 package sync
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"errors"
@@ -92,7 +93,8 @@ func (inc *incrementalUpdate) hasCompactBoundary() bool {
 // rescan the affected call instead of stamping it current.
 func (inc *incrementalUpdate) hasResultSubagentLink() bool {
 	for _, link := range inc.links {
-		if link.HasResult && strings.TrimSpace(link.ResultContentRaw) != "" {
+		if link.HasResult && (link.ResultContentText != "" ||
+			strings.TrimSpace(link.ResultContentRaw) != "") {
 			return true
 		}
 	}
@@ -153,7 +155,7 @@ func (e *Engine) tryProviderIncrementalAppend(
 		if fork {
 			// A full fork write updates provenance with content. This declines
 			// cursor resumption without defeating later unchanged-source gates.
-			return processResult{}, false
+			return processResult{fullParseReason: "Codex fork source"}, false
 		}
 	}
 	if path == "" {
@@ -166,25 +168,32 @@ func (e *Engine) tryProviderIncrementalAppend(
 	// session_index.jsonl title, so that check stays keyed to it: a fork would
 	// pay a DB lookup that can never report a change.
 	providerAgent := provider.Definition().Type
-	if isCodexFormatAgent(providerAgent) &&
-		(file.ForceParse ||
-			e.pathNeedsProjectReparse(ctx, providerAgent, path) ||
-			(providerAgent == parser.AgentCodex &&
-				e.codexIndexSessionNameChanged(ctx, path))) {
-		return processResult{forceReplace: true}, false
+	if isCodexFormatAgent(providerAgent) {
+		switch {
+		case file.ForceParse:
+			return processResult{forceReplace: true, fullParseReason: "refresh requested"}, false
+		case e.pathNeedsProjectReparse(ctx, providerAgent, path):
+			return processResult{forceReplace: true, fullParseReason: "project needs reparse"}, false
+		case providerAgent == parser.AgentCodex && e.codexIndexSessionNameChanged(ctx, path):
+			return processResult{forceReplace: true, fullParseReason: "session index title changed"}, false
+		}
 	}
+
+	metaTitleChanged := providerAgent == parser.AgentClaude && e.claudeSubagentMetaTitleChanged(ctx, path)
 	info, err := os.Stat(path)
 	if err != nil {
-		return processResult{}, false
+		reason := ""
+		if _, stored := e.db.GetCwdByAgentPath(ctx, e.effectiveSourcePath(path), string(file.Agent)); stored {
+			reason = "source stat failed"
+		}
+		return processResult{forceReplace: metaTitleChanged, fullParseReason: reason}, false
 	}
 
 	parseFn := func(
 		_ string, inc *db.IncrementalInfo,
 	) ([]parser.ParsedMessage, []parser.ClaudeSubagentLink, []parser.ParsedToolCallUpdate, []parser.ParsedMessageTokenUsageUpdate, time.Time, int64, *string, []byte, error) {
-		// The Claude parser needs the stored tail's provider message id
-		// so its queued-command masking fallback fires only for a real
-		// same-message.id continuation; without it, every routine queued
-		// command followed by a fresh response would force a full parse.
+		// Claude needs the tail message ID for split detection. Usage archives
+		// also need the session end time, since they drop trailing hook rows.
 		var storedLastClaudeMessageID *string
 		var storedTailTimestamp time.Time
 		var storedSessionName *string
@@ -194,14 +203,12 @@ func (e *Engine) tryProviderIncrementalAppend(
 			storedLastClaudeMessageID = &id
 			var tailTimestamp string
 			terr := e.db.Reader().QueryRow(ctx, `
-				SELECT COALESCE(timestamp, '') FROM messages
-				WHERE session_id = ? AND ordinal < ?
-				ORDER BY ordinal DESC LIMIT 1`,
-				inc.ID, inc.NextOrdinal,
-			).Scan(&tailTimestamp)
+				SELECT COALESCE((SELECT NULLIF(ended_at, '') FROM sessions WHERE id = ? AND ?),
+				 (SELECT timestamp FROM messages WHERE session_id = ? AND ordinal < ? ORDER BY ordinal DESC LIMIT 1), '')`,
+				inc.ID, e.db.ArchiveContent().UsageOnly(), inc.ID, inc.NextOrdinal).Scan(&tailTimestamp)
 			if terr != nil && !errors.Is(terr, sql.ErrNoRows) {
 				return nil, nil, nil, nil, time.Time{}, 0, nil, nil,
-					parser.ErrIncrementalNeedsFullParse
+					parser.IncrementalFullParse("cannot read stored tail timestamp")
 			}
 			storedTailTimestamp, _ = db.ParseStoredTimestamp(tailTimestamp)
 			links, lerr := e.db.GetSessionPRLinkURLs(ctx, inc.ID)
@@ -242,6 +249,8 @@ func (e *Engine) tryProviderIncrementalAppend(
 				StoredSessionName:         storedSessionName,
 				StoredPRLinks:             storedPRLinks,
 				StoredPendingUsageOrdinal: inc.PendingUsageOrdinal,
+				StoredReasoningOrdinal:    inc.NewestReasoningUsageOrdinal,
+				StoredUsageTargetsExact:   inc.UsageTargetsExact,
 			},
 		)
 		if perr != nil {
@@ -253,7 +262,7 @@ func (e *Engine) tryProviderIncrementalAppend(
 				// Signal the shared helper to fall back to a
 				// full parse that replaces stored messages.
 				return nil, nil, nil, nil, time.Time{}, 0, nil, nil,
-					parser.ErrIncrementalNeedsFullParse
+					parser.IncrementalFullParse(cmp.Or(outcome.FullParseReason, "provider declined"))
 			}
 			// A plain full-parse fallback without a replace request.
 			// The Claude provider always sets ForceReplace on its
@@ -286,7 +295,7 @@ func (e *Engine) tryProviderIncrementalAppend(
 	}
 	return e.tryIncrementalJSONL(
 		ctx, file, info, file.Agent, parseFn,
-		checkpoint, fullHash, hashState, currentHash,
+		checkpoint, fullHash, hashState, currentHash, metaTitleChanged,
 	)
 }
 
@@ -344,6 +353,7 @@ func (e *Engine) tryIncrementalJSONL(
 	fullHash string,
 	hashState []byte,
 	currentHash string,
+	metaTitleChanged bool,
 ) (processResult, bool) {
 	if e.forceParse || e.forceFullParse || file.ForceFullParse {
 		// Parse-diff and explicit full imports never produce append deltas.
@@ -354,8 +364,43 @@ func (e *Engine) tryIncrementalJSONL(
 		lookupPath = e.pathRewriter(file.Path)
 	}
 	inc, ok := e.db.GetSessionForIncremental(ctx, lookupPath, string(agent))
-	if !ok || inc.FileSize <= 0 {
-		return processResult{}, false
+	if !ok {
+		reason := ""
+		if _, found := e.db.GetCwdByAgentPath(ctx, lookupPath, string(agent)); found {
+			reason = "no single stored session for source"
+			if _, _, active := e.db.GetFileInfoByAgentPath(ctx, lookupPath, string(agent)); !active {
+				reason = "source restored"
+			}
+		} else if e.archiveRebuildIndex != nil {
+			reason = "archive rebuild"
+		} else if isCodexFormatAgent(agent) {
+			sibling, label := "", ""
+			switch {
+			case strings.HasSuffix(file.Path, ".jsonl.zst"):
+				sibling, label = strings.TrimSuffix(file.Path, ".zst"), "compressed transcript"
+			case strings.HasSuffix(file.Path, ".jsonl"):
+				sibling, label = file.Path+".zst", "restored plain transcript"
+			}
+			if sibling != "" {
+				if _, found := e.db.GetCwdByAgentPath(ctx, e.effectiveSourcePath(sibling), string(agent)); found {
+					reason = label
+				}
+			}
+		}
+		return processResult{forceReplace: metaTitleChanged, fullParseReason: reason}, false
+	}
+	if inc.FileSize <= 0 {
+		return processResult{forceReplace: metaTitleChanged, fullParseReason: "no stored offset"}, false
+	}
+
+	if agent == parser.AgentClaude {
+		maxOrdinal := e.db.MaxOrdinal(ctx, inc.ID)
+		if maxOrdinal >= inc.NextOrdinal {
+			return processResult{forceReplace: true, ordinalDrift: true, fullParseReason: "stored ordinals drifted"}, false
+		}
+	}
+	if metaTitleChanged {
+		return processResult{forceReplace: true, fullParseReason: "subagent title changed"}, false
 	}
 
 	// A session archived before the cwd allow-list was configured
@@ -364,7 +409,7 @@ func (e *Engine) tryIncrementalJSONL(
 	// so the same veto applies; it also re-derives the cwd from the
 	// whole file, which covers a stored cwd that predates cwd capture.
 	if !e.cwdFilter.allows(inc.Cwd) {
-		return processResult{}, false
+		return processResult{fullParseReason: "cwd filter"}, false
 	}
 
 	// Existing rows from an older parser lack new metadata
@@ -372,7 +417,7 @@ func (e *Engine) tryIncrementalJSONL(
 	// up rather than appending new rows on top of stale ones.
 	if e.db.GetSessionDataVersion(ctx, inc.ID) <
 		db.CurrentDataVersion() {
-		return processResult{}, false
+		return processResult{fullParseReason: "parser upgrade"}, false
 	}
 
 	currentSize := info.Size()
@@ -382,7 +427,7 @@ func (e *Engine) tryIncrementalJSONL(
 	// identity, which makes a full-file replacement look like an
 	// append from the old file_size offset.
 	if inc.MsgCount == 0 {
-		return processResult{}, false
+		return processResult{fullParseReason: "no stored messages"}, false
 	}
 
 	// If the file was replaced (different inode/device), fall
@@ -395,29 +440,11 @@ func (e *Engine) tryIncrementalJSONL(
 		if curInode != 0 && curDevice != 0 &&
 			(curInode != inc.FileInode ||
 				curDevice != inc.FileDevice) {
-			log.Printf(
-				"incremental %s %s: file identity changed "+
-					"(inode %d→%d, device %d→%d), full parse",
-				agent, file.Path,
-				inc.FileInode, curInode,
-				inc.FileDevice, curDevice,
-			)
-			return processResult{forceReplace: true}, false
+			return processResult{forceReplace: true, fullParseReason: "file replaced"}, false
 		}
 	}
 	if currentSize < inc.FileSize {
-		if e.pathRewriter != nil {
-			log.Printf(
-				"incremental %s remote source: file truncated from %d to %d, full parse",
-				agent, inc.FileSize, currentSize,
-			)
-		} else {
-			log.Printf(
-				"incremental %s %s: file truncated from %d to %d, full parse",
-				agent, file.Path, inc.FileSize, currentSize,
-			)
-		}
-		return processResult{forceReplace: true}, false
+		return processResult{forceReplace: true, fullParseReason: "file truncated"}, false
 	}
 	if currentSize == inc.FileSize {
 		if isCodexFormatAgent(agent) {
@@ -425,7 +452,7 @@ func (e *Engine) tryIncrementalJSONL(
 			// reach the fingerprint path. Codex's composite mtime may also
 			// change when session_index.jsonl does. Let the later database
 			// freshness checks decide whether to skip or full-parse.
-			return processResult{}, false
+			return processResult{fullParseReason: "mtime changed, size unchanged"}, false
 		}
 		// Equal times mean an earlier gate declined this row on purpose: an
 		// explicit refresh, or stored metadata that needs repair.
@@ -434,11 +461,7 @@ func (e *Engine) tryIncrementalJSONL(
 			e.sourceOnlyTouched(ctx, file.Path, info, inc.ID, currentHash) {
 			return processResult{skip: true, contentVerified: true}, true
 		}
-		log.Printf(
-			"incremental %s %s: file size unchanged at %d but changed since last sync, full parse",
-			agent, file.Path, currentSize,
-		)
-		return processResult{forceReplace: true}, false
+		return processResult{forceReplace: true, fullParseReason: "rewritten in place"}, false
 	}
 
 	// Persist the same effective file_mtime a full parse would store. Codex
@@ -474,10 +497,6 @@ func (e *Engine) tryIncrementalJSONL(
 	if err != nil {
 		lease.Release()
 		if parser.IsIncrementalFullParseFallback(err) {
-			log.Printf(
-				"incremental %s %s: %v (explicit full parse fallback)",
-				agent, file.Path, err,
-			)
 			// The fallback fires when appended lines update
 			// already-stored rows (toolUseResult.agentId
 			// linkage, same-message.id chunk merging). The
@@ -485,13 +504,10 @@ func (e *Engine) tryIncrementalJSONL(
 			// otherwise the append-only write path skips
 			// rows whose ordinal ≤ maxOrd and the updates
 			// are silently dropped.
-			return processResult{forceReplace: true}, false
+			return processResult{forceReplace: true, fullParseReason: parser.FullParseReason(err)}, false
 		}
-		log.Printf(
-			"incremental %s %s: %v (full parse)",
-			agent, file.Path, err,
-		)
-		return processResult{}, false
+		log.Printf("incremental %s %s: %v (full parse)", agent, file.Path, err)
+		return processResult{fullParseReason: "incremental read error"}, false
 	}
 
 	if isCodexFormatAgent(agent) {
@@ -509,7 +525,7 @@ func (e *Engine) tryIncrementalJSONL(
 		}
 		if missing {
 			lease.Release()
-			return processResult{forceReplace: true}, false
+			return processResult{forceReplace: true, fullParseReason: "missing tool result metadata"}, false
 		}
 	}
 
@@ -551,8 +567,11 @@ func (e *Engine) tryIncrementalJSONL(
 		// not an unfinished partial tail at EOF. Resume the hash state
 		// through newOffset (the last complete record) rather than trusting
 		// the full-file hash computed by the checkpoint gate.
+		// A restricted archive's state stops at a block boundary before the
+		// committed offset; the gate verified the offset it records.
+		stateOffset, _ := db.SHA256StateOffset(hashState)
 		if state, hash, hashErr := codexResumeHashFn(
-			file.Path, inc.FileSize, newOffset, hashState,
+			file.Path, stateOffset, newOffset, hashState,
 		); hashErr == nil {
 			incHash = hash
 			hashState = state
@@ -564,7 +583,7 @@ func (e *Engine) tryIncrementalJSONL(
 			)
 			incHash = fullHash
 		}
-	} else if agent == parser.AgentClaude && e.pathRewriter == nil && !e.db.ArchiveContent().OmitsToolContent() {
+	} else if agent == parser.AgentClaude && e.pathRewriter == nil {
 		if state, hash, err := codexResumeHashFn(file.Path, 0, newOffset, nil); err == nil {
 			incHash = hash
 			hashState = state
@@ -753,13 +772,8 @@ func (e *Engine) tryIncrementalJSONL(
 					retentionLease: lease,
 				}, true
 			case verdict != parser.ClaudeSplitNone:
-				log.Printf(
-					"incremental %s %s: appended chunk shares"+
-						" message.id with stored tail, full parse",
-					agent, file.Path,
-				)
 				lease.Release()
-				return processResult{forceReplace: true}, false
+				return processResult{forceReplace: true, fullParseReason: "split reply"}, false
 			}
 		}
 	}
@@ -783,13 +797,8 @@ func (e *Engine) tryIncrementalJSONL(
 	if !e.db.ArchiveContent().UsageOnly() &&
 		agent == parser.AgentClaude && inc.FirstMessage == "" &&
 		chunkHasRealUserPrompt(newMsgs) {
-		log.Printf(
-			"incremental %s %s: first real user prompt after "+
-				"empty preview, full parse",
-			agent, file.Path,
-		)
 		lease.Release()
-		return processResult{}, false
+		return processResult{fullParseReason: "first real prompt after empty preview"}, false
 	}
 
 	newUserCount := countUserMsgs(newMsgs)

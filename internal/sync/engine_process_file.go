@@ -37,6 +37,7 @@ type sourceMissingMember struct {
 }
 
 type processResult struct {
+	fullParseReason string
 	// sourceBytes is the physical source size used to acquire the retention
 	// lease and to account this result against the pending write batch byte
 	// cap. Zero on lease-free skips.
@@ -108,6 +109,8 @@ type processResult struct {
 	// messages can reuse existing ordinals, so the default
 	// append-only writeMessages would silently drop the rewrite.
 	forceReplace bool
+	// ordinalDrift requires an atomic replacement so a failed recovery retries.
+	ordinalDrift bool
 	cacheKey     string
 	// retrySessionIDs carries provider per-result data-version state.
 	// Legacy parsers use needsRetry as a source-wide fallback.
@@ -136,9 +139,13 @@ type processResult struct {
 	// the write path, which promotes it once the session's batch is
 	// confirmed fully written (see opencode_storage_gate.go). Empty for
 	// everything else.
-	storageTrustPath  string
-	storageTrustState string
-	storageTrustSnap  storageTrustSnapshot
+	storageTrustPath    string
+	storageTrustState   string
+	storageTrustSnap    storageTrustSnapshot
+	verifiedCapture     verifiedSourceCapture
+	verifiedMtime       int64
+	verifiedStateOK     bool
+	unresolvedForkEpoch uint64
 	// retentionLease bounds the memory retained by this result's parsed data.
 	// It is acquired at the parse seams (provider parse, incremental parse,
 	// legacy/S3 parse) and only ever set on a result carrying parsed data; skip
@@ -734,7 +741,16 @@ func (e *Engine) processProviderFile(
 	codexAuditDeepVerify := e.checkpointAudit.Load() &&
 		isCodexFormatAgent(file.Agent)
 	var codexUnchangedMtime int64
-	verifiedCapture, verifiedMtime, verifiedFresh, verifiedStateOK := e.verifiedProviderSourceState(provider, source, file)
+	unresolvedForkEpoch := e.unresolvedCodexForks.currentEpoch()
+	verifiedCapture, verifiedMtime, verifiedFresh, verifiedStateOK := e.verifiedProviderSourceState(ctx, provider, source, file)
+	if isCodexFormatAgent(file.Agent) && !explicitForce && !forceSourceCwdParse &&
+		!codexAuditDeepVerify && verifiedStateOK {
+		if skipRes, ok := e.unresolvedCodexForkSkip(
+			ctx, provider, file, verifiedCapture, verifiedMtime,
+		); ok {
+			return skipRes, true
+		}
+	}
 	if !forceSourceCwdParse && !codexForceFullParse &&
 		!codexProvenUnchanged && !codexAuditDeepVerify &&
 		verifiedStateOK && verifiedFresh {
@@ -774,22 +790,9 @@ func (e *Engine) processProviderFile(
 	// content-authority providers under a pathRewriter: materialized
 	// remote stats cannot prove a re-download unchanged, so their remote
 	// freshness stays content-hash arbitrated.
-	var preParseStatHash *pendingProviderStatHash
-	if hasher, ok := e.sources().providerStatHashers[file.Agent]; ok &&
-		e.providerStatDigestEligible(file.Agent) {
-		if physicalPath := providerDiscoveredPath(source); physicalPath != "" {
-			targetKey := physicalPath
-			if e.pathRewriter != nil {
-				targetKey = e.pathRewriter(physicalPath)
-			}
-			preParseStatHash = &pendingProviderStatHash{
-				agent:        file.Agent,
-				physicalPath: physicalPath,
-				targetKey:    targetKey,
-				digest:       hasher.ComputeMultiFileStatHash(physicalPath),
-			}
-		}
-	}
+	preParseStatHash := e.capturePendingProviderStatHash(
+		ctx, file.Agent, providerDiscoveredPath(source),
+	)
 
 	// Persisted stat-digest skip. This runs before the single-session
 	// content guard below on purpose: a matching digest (size, mtime,
@@ -1035,8 +1038,12 @@ func (e *Engine) processProviderFile(
 				providerSemantics,
 			)
 			indexChanged, indexVerified := false, true
-			if file.Agent == parser.AgentCodex {
+			switch file.Agent {
+			case parser.AgentCodex:
 				indexChanged, indexVerified = e.codexCachedIndexSessionNameState(ctx, file.Path)
+			case parser.AgentClaude:
+				indexChanged = e.claudeSubagentMetaTitleChanged(ctx, file.Path)
+			default:
 			}
 			if !cacheFresh {
 				e.clearSkip(ctx, cacheKey)
@@ -1130,11 +1137,11 @@ func (e *Engine) processProviderFile(
 	var incRes processResult
 	var incOK bool
 	if codexForceFullParse {
-		incRes = processResult{forceReplace: true}
+		incRes = processResult{forceReplace: true, fullParseReason: "invalid checkpoint"}
 	} else if codexAuditDeepVerify {
 		// The audit content-hashes the full source below and repairs only
 		// on mismatch; never tail-apply against a prefix it cannot prove.
-		incRes = processResult{}
+		incRes = processResult{fullParseReason: "checkpoint audit"}
 	} else if !forceSourceCwdParse {
 		incRes, incOK = e.tryProviderIncrementalAppend(
 			ctx, provider, source, file, fingerprint,
@@ -1261,9 +1268,9 @@ func (e *Engine) processProviderFile(
 	memberForceParseRequested := e.forceParse || e.forceFullParse || file.ForceParse ||
 		fileForceFullParse
 	if !forceSourceCwdParse && !incForceReplace && !memberForceParseRequested &&
-		e.providerSourceUnchangedInDB(
+		(e.providerDBBackedWorkerSourceFresh(ctx, file.Agent, source, fingerprint) || e.providerSourceUnchangedInDB(
 			ctx, source, fingerprint, providerSemantics, preParseStatHash,
-		) {
+		)) {
 		return processResult{
 			skip:      true,
 			mtime:     fingerprint.MTimeNS,
@@ -1309,9 +1316,11 @@ func (e *Engine) processProviderFile(
 	// data. A result still classified as a skip below releases it immediately.
 	sourceBytes := e.parseRetentionSourceBytes(file)
 	if sizer, ok := provider.(parser.ParseSourceSizer); ok {
-		sourceBytes, err = sizer.ParseSourceSize(ctx, source)
-		if err != nil {
-			return processResult{err: err}, true
+		sizedBytes, sizeErr := sizer.ParseSourceSize(ctx, source)
+		if sizeErr == nil {
+			sourceBytes = sizedBytes
+		} else if !errors.Is(sizeErr, parser.ErrUseDefaultParseSourceSize) {
+			return processResult{err: sizeErr}, true
 		}
 	}
 	unknownSourceSize := sourceBytes < 0
@@ -1368,6 +1377,7 @@ func (e *Engine) processProviderFile(
 		stagedSink.database = e.db
 		stagedSink.idPrefix = e.idPrefix
 		stagedSink.disableSignals = e.disableSignalRecompute
+		stagedSink.afterStageEvent = e.codexStagedEventHook
 		stagedGCRelease = beginStagedColdSync()
 	}
 	admission := &providerResultAdmission{
@@ -1376,6 +1386,32 @@ func (e *Engine) processProviderFile(
 		policy:          providerSemantics.UnchangedResults,
 		codexIdentities: isCodexFormatAgent(file.Agent) && stagedSink == nil,
 	}
+	if !e.forceParse && (file.Agent == parser.AgentClaude || isCodexFormatAgent(file.Agent)) {
+		reason := incRes.fullParseReason
+		if reason == "" {
+			switch {
+			case e.forceFullParse:
+				reason = "forced full sync"
+			case file.ForceFullParse:
+				reason = "source refresh"
+			case forceSourceCwdParse:
+				reason = "cwd filter changed"
+			case sourceForceReplace:
+				reason = "subagent title changed"
+			}
+		}
+		if e.archiveRebuildIndex != nil && reason == "no single stored session for source" {
+			reason = "archive rebuild"
+		}
+		if reason != "" {
+			logPath := file.Path
+			if e.pathRewriter != nil {
+				logPath = "remote source"
+			}
+			log.Printf("full parse %s %s: %s", file.Agent, logPath, reason)
+		}
+	}
+
 	var outcome parser.ParseOutcome
 	if stagedSink != nil {
 		if e.forceParseRequested(file) {
@@ -1383,10 +1419,8 @@ func (e *Engine) processProviderFile(
 				providerDiscoveredPath(source),
 			)
 		}
-		stagedConfig := providerConfig
-		stagedConfig.Machine = machine
 		outcome, err = stagedCodexParseOutcome(
-			ctx, stagedConfig, source, fingerprint, stagedSink,
+			ctx, provider, machine, source, stagedSink,
 		)
 		if err == nil {
 			outcome, err = admission.admitAll(outcome)
@@ -1661,6 +1695,7 @@ func (e *Engine) processProviderFile(
 		cacheKey:             cacheKey,
 		noCacheSkip:          !cleanCache || truncationVerifyFailed,
 		forceReplace:         outcome.ForceReplace || incForceReplace,
+		ordinalDrift:         incRes.ordinalDrift,
 		suppressPresenceSweep: outcome.SkipReason == parser.SkipUnsupportedSource ||
 			!outcome.ResultSetComplete,
 		providerFailureCount:     providerFailureCount,
@@ -1672,6 +1707,10 @@ func (e *Engine) processProviderFile(
 		sourceCwdResolution:      cwdDecision.resolution,
 		sourceCwdStored:          cwdDecision.storedCwd,
 		sourceCwdStoredOK:        cwdDecision.storedOK,
+		verifiedCapture:          verifiedCapture,
+		verifiedMtime:            verifiedMtime,
+		verifiedStateOK:          verifiedStateOK,
+		unresolvedForkEpoch:      unresolvedForkEpoch,
 	}
 	if (file.Agent == parser.AgentOmnigent ||
 		file.Agent == parser.AgentCursorIDE) && cacheSkip && cleanCache &&
@@ -1726,6 +1765,17 @@ func (e *Engine) processProviderFile(
 		)
 	}
 	return res, true
+}
+
+// DB-backed sources use their provider's mtime and hash freshness contract;
+// their fingerprints need not carry the size stored in the session row.
+func (e *Engine) providerDBBackedWorkerSourceFresh(ctx context.Context, agent parser.AgentType, source parser.SourceRef, fingerprint parser.SourceFingerprint) bool {
+	switch agent {
+	case parser.AgentWarp, parser.AgentForge, parser.AgentPiebald, parser.AgentZCode, parser.AgentGoose, parser.AgentCrush:
+		return e.providerDBBackedSourceFresh(ctx, agent, source, fingerprint)
+	default:
+		return false
+	}
 }
 
 // dropUnchangedSharedSQLiteResults reproduces the legacy per-session skip the

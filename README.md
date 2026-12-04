@@ -4,21 +4,20 @@ Browse, search, and track costs across your AI coding agents. Your session
 archive stays on your machine unless you choose a feature that shares it.
 
 This README and the [documentation](https://agentsview.io/docs/) follow `main`.
-The latest release is **v0.47.0**. Check the
+The latest release is **v0.49.1**. Check the
 [changelog](https://agentsview.io/docs/changelog/) for what it includes.
 
-Version 0.47.0 adds the
-[Friction Log](https://agentsview.io/docs/quality/#friction-log), a daily review
-of corrections, tool errors, and recurring problems that can file Kata issues.
-Find the session and prompt behind a line of code with
-[`agentsview why`](https://agentsview.io/docs/commands/#agentsview-why), and
-turn on [search by meaning](https://agentsview.io/docs/semantic-search/) from
-Settings without editing configuration. Usage and search are much faster on
-large archives. Choose message colors and a color-blind safe chart palette, and
-import Open Interpreter sessions. Commands are now grouped under `source`,
-`report`, `replica`, and `index`; older names still work. The `main` branch also
-supports Muse Personal sessions, collected by an AgentsView that runs on your
-Muse's hosted machine rather than your laptop.
+Version 0.49 adds
+[pull-request push links](https://agentsview.io/docs/session-api/#pull-request-links),
+[single-session conversation JSONL exports](https://agentsview.io/docs/conversation-export/),
+[one-command embedding server switching](https://agentsview.io/docs/semantic-search/)
+plus role and agent embedding filters,
+[`agentsview archive copy`](https://agentsview.io/docs/commands/#agentsview-archive),
+direct links to individual messages, View-menu reading width, nested `claude -p`
+and `codex exec` launcher runs, reporting schemas 7 and 8 (including per-reply
+repository credit and Codex Cloud account deduplication), faster startup,
+search, and `pg push` pipelining, and full keyboard and screen-reader
+accessibility across the main pages.
 
 <p align="center">
   <img src="https://agentsview.io/assets/generated/screenshots/dashboard.png" alt="Analytics dashboard" width="720">
@@ -78,10 +77,11 @@ machine, syncs them into a local SQLite database, and serves a web UI at
 
 The daemon is the server: the web UI, API, session sync, and file watchers share
 one process. Choose `serve` for a foreground process or `daemon start` for a
-background process. Running `serve` when a compatible daemon is already running
-reports its URL and exits with an error (status 1) in the foreground.
-`daemon stop` and `serve stop` both stop that writable server, including sync;
-`serve stop` also stops read-only replica servers for the same data directory.
+background process. Foreground `serve` replaces a same-version temporary
+background daemon. If a persistent compatible daemon is running, `serve` reports
+its URL and exits with an error (status 1). `daemon stop` and `serve stop` both
+stop that writable server, including sync; `serve stop` also stops read-only
+replica servers for the same data directory.
 
 For custom directories, additional agent homes, and supported S3 sources, see
 [Session discovery](https://agentsview.io/docs/configuration/#session-discovery).
@@ -304,7 +304,7 @@ agentsview report stats --include-git-outcomes
   for Chinese, Japanese, and Korean text in SQLite, including Chinese word
   segmentation through `simple`/cppjieba
 - **Semantic search** (opt-in) -- search by meaning using local embeddings by
-  default. Choose Settings → Embeddings → Turn on or run
+  default. Choose Settings → Search by meaning → Turn on or run
   `agentsview index embeddings build` to set it up. Agents use keyword search
   until indexing is ready; content-search matches cite the conversation unit
   they came from. Configure other providers in
@@ -365,6 +365,7 @@ local Amp thread JSON files.
 | Cursor                | `~/.cursor/projects/`                                                                                                                                                                                                                                |
 | DeepSeek TUI          | `~/.codewhale/sessions/`, `~/.deepseek/sessions/`                                                                                                                                                                                                    |
 | DeepSeek Harness      | `~/.dsh/sessions/` (or `$DSH_HOME/sessions/`)                                                                                                                                                                                                        |
+| Factory Droid         | `~/.factory/sessions/`                                                                                                                                                                                                                               |
 | Forge                 | `~/.forge/`                                                                                                                                                                                                                                          |
 | Gemini CLI            | `~/.gemini/`                                                                                                                                                                                                                                         |
 | Goose                 | `~/.local/share/goose/sessions/` (macOS and Linux), `%APPDATA%\\Block\\goose\\data\\sessions\\` (Windows)                                                                                                                                            |
@@ -415,7 +416,7 @@ local Amp thread JSON files.
 | TraeX (TRAE CLI)      | `~/.trae/cli/sessions/`, `~/.trae/cli/archived_sessions/`                                                                                                                                                                                            |
 | Warp                  | `~/.warp/` (platform-dependent)                                                                                                                                                                                                                      |
 | WorkBuddy             | `~/.workbuddy/projects/`                                                                                                                                                                                                                             |
-| CodeBuddy CN          | `%LOCALAPPDATA%\\CodeBuddyExtension\\Data\\` (Windows), `~/Library/Application Support/CodeBuddyExtension/Data/` (macOS), `~/.config/CodeBuddyExtension/Data/` (Linux)                                                                               |
+| CodeBuddy CN          | `~/.codebuddy/projects/` (CLI/5.x), `CodeBuddyExtension/Data/` (4.x, platform-dependent)                                                                                                                                                             |
 | ZCode                 | `~/.zcode/cli/db/`, `~/.zcode/cli/`                                                                                                                                                                                                                  |
 | Zed                   | `~/Library/Application Support/Zed/` (macOS)                                                                                                                                                                                                         |
 | Zencoder              | `~/.zencoder/sessions/`                                                                                                                                                                                                                              |
@@ -560,11 +561,11 @@ RooCode-derived VS Code extension that wrote per-task JSON under
 
 Local imports use a persisted installation ID, so updates and network changes do
 not split sessions across machine identities. `telemetry-install-id` stores the
-ID independently of telemetry. The display label defaults to the current
-hostname; set `local_machine_name` in `config.toml` for a fixed label after a
-daemon restart. Upgrades adopt historical local sessions when the archive has
-saved ownership. Older archives keep historical keys until you select the local
-ones with `agentsview db adopt-machine`; see the
+ID. The display label defaults to the current hostname; set `local_machine_name`
+in `config.toml` for a fixed label after a daemon restart. Upgrades adopt
+historical local sessions when the archive has saved ownership. Older archives
+keep historical keys until you select the local ones with
+`agentsview db adopt-machine`; see the
 [upgrade guide](https://agentsview.io/configuration/#upgrading-historical-machine-keys).
 
 One primary AgentsView instance can ingest native agent session directories
@@ -744,37 +745,11 @@ configuration.
 
 ## Privacy
 
-agentsview sends limited anonymous telemetry to PostHog: a `daemon_active` ping
-at most once per UTC day while the server runs. The browser checks with
-`app_opened` once a day; reloads and focus don't repeat it that day, and a
-disabled reply stops reports and visit tracking. See the
-[telemetry configuration](docs/configuration.md#anonymous-daemon-telemetry) for
-scope and delivery limits. The server also sends `setup_finished` once per
-installation when the archive first has a session in the default session list,
-including orphaned sessions and excluding automated sessions and trash. Existing
-installs with such a session send it on their first start after upgrading. The
-web UI sends `visit_ended` with `surface: web` and visible visit duration in
-fixed buckets: `under_1m`, `1_to_5m`, `5_to_30m`, or `over_30m`. The web UI also
-reports searches (search mode), session views (the session's agent type), screen
-views (screen name, once per installation per UTC day on the server), exports
-(format), generated insights (insight kind), and analytics page views (page
-name), each with one value from a fixed list in the server that drops anything
-else. All events use a stable random install ID as the event `DistinctId`.
-[Feature outcomes](docs/configuration.md#anonymous-daemon-telemetry) also count
-empty searches, visible errors, and failed sync attempts. The events include
-`application=agentsview`, app version, commit, distribution (such as `homebrew`;
-empty for source builds), OS, and CPU architecture, with
-`$process_person_profile=false` and `$geoip_disable=true`. It does not include
-session, project, prompt, file path, account, or machine identity. Disable
-telemetry with `AGENTSVIEW_TELEMETRY_ENABLED=0`, `TELEMETRY_ENABLED=0`, or
-`DO_NOT_TRACK=1`. A build sends telemetry only when it has the PostHog project
-key and a release version such as `0.33.0`. Release builds and the `make` build
-targets set the key at link time. Plain `go build` and `go test` binaries have
-no key and send nothing. Telemetry also stays off in CI.
-
 All session data stays on your machine. The server binds to `127.0.0.1` by
 default. The update check is optional and can be disabled with
 `--no-update-check`.
+
+See [Usage Reporting](docs/configuration.md#usage-reporting) for telemetry.
 
 ## Documentation
 
